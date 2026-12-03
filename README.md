@@ -63,7 +63,7 @@ flutter run
 
 「Build OBS Flutter」は Flutter 3.47.9 を使用し、検証後に Android、iOS、Windows、Linux、macOS を並行ビルドします。成果物は Actions から取得できます。
 
-`.github/workflows/build-app-files.yml` は、指定された Keynako のワークフローを原文のまま収録しています。このファイルのジョブは Keynako のソース構成、スクリプト、署名設定を前提とします。[Keynako のワークフロー](https://github.com/StupidGame/Keynako/blob/main/.github/workflows/build-app-files.yml)
+Keynako のワークフローは、Keynako 専用のソース構成、スクリプト、署名設定を前提とします。原文は参照用に保存しています。[コピーしたワークフロー](.github/reference/keynako/build-app-files.yml) · [Keynako の原文](https://github.com/StupidGame/Keynako/blob/main/.github/workflows/build-app-files.yml)
 
 Android の継続配布には同じ署名鍵を使います。`signing/android-release.p12.enc` は AES-256 で暗号化した配布用キーストアです。復号パスフレーズをリポジトリの Actions Secret `OBS_ANDROID_SIGNING_PASSPHRASE` に登録すると、この鍵で署名します。既存の配布鍵を利用する場合は、Secrets に `OBS_ANDROID_KEYSTORE_BASE64`、`OBS_ANDROID_STORE_PASSWORD`、`OBS_ANDROID_KEY_ALIAS`、`OBS_ANDROID_KEY_PASSWORD` を設定すると、プッシュと手動実行でその鍵を使います。Secrets が未設定の場合と PR のビルドには、ランナーで生成される開発用の鍵を使います。この鍵で署名したビルド間では、端末上での上書き更新ができないことがあります。
 

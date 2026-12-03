@@ -68,10 +68,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          build_log="$(mktemp "$RUNNER_TEMP/obs-flutter-build.XXXXXX")"
+          keystore_file=''
+          cleanup() {
+            rm -f -- "$build_log"
+            if [[ -n "$keystore_file" ]]; then
+              rm -f -- "$keystore_file"
+            fi
+          }
+          trap cleanup EXIT
           if [[ -n "$KEYSTORE_BASE64" ]]; then
             umask 077
-            export OBS_ANDROID_KEYSTORE="$RUNNER_TEMP/obs-flutter.jks"
-            trap 'rm -f "$OBS_ANDROID_KEYSTORE"' EXIT
+            keystore_file="$RUNNER_TEMP/obs-flutter.jks"
+            export OBS_ANDROID_KEYSTORE="$keystore_file"
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$OBS_ANDROID_KEYSTORE"
             for value in "$OBS_ANDROID_STORE_PASSWORD" "$OBS_ANDROID_KEY_ALIAS" "$OBS_ANDROID_KEY_PASSWORD"; do
               if [[ -z "$value" ]]; then
@@ -81,8 +90,8 @@ jobs:
             done
           elif [[ -n "$OBS_ANDROID_SIGNING_PASSPHRASE" ]]; then
             umask 077
-            export OBS_ANDROID_KEYSTORE="$RUNNER_TEMP/obs-flutter.p12"
-            trap 'rm -f "$OBS_ANDROID_KEYSTORE"' EXIT
+            keystore_file="$RUNNER_TEMP/obs-flutter.p12"
+            export OBS_ANDROID_KEYSTORE="$keystore_file"
             openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
               -in signing/android-release.p12.enc -out "$OBS_ANDROID_KEYSTORE" \
               -pass env:OBS_ANDROID_SIGNING_PASSPHRASE
@@ -91,7 +100,18 @@ jobs:
             export OBS_ANDROID_KEY_PASSWORD="$OBS_ANDROID_SIGNING_PASSPHRASE"
           fi
           unset KEYSTORE_BASE64 OBS_ANDROID_SIGNING_PASSPHRASE
-          flutter build apk --release --build-number="$GITHUB_RUN_NUMBER"
+          for delay in 45 90 0; do
+            if flutter build apk --release --build-number="$GITHUB_RUN_NUMBER" 2>&1 | tee "$build_log"; then
+              exit 0
+            else
+              build_status=$?
+            fi
+            if [[ "$delay" == 0 ]] || ! grep -Fq 'Received status code 429 from server' "$build_log"; then
+              exit "$build_status"
+            fi
+            echo "Gradle downloads were rate limited (HTTP 429). Retrying in ${delay}s."
+            sleep "$delay"
+          done
       - name: Verify and package APK
         shell: bash
         run: |
