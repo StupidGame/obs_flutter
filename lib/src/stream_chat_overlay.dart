@@ -7,24 +7,15 @@ import 'models.dart';
 import 'stream_chat.dart';
 import 'stream_metadata.dart';
 
-class StreamChatOverlay extends StatefulWidget {
-  const StreamChatOverlay({
-    super.key,
-    required this.api,
-    required this.service,
-    required this.onConnect,
-  });
+class StreamChatFeed extends ChangeNotifier {
+  StreamChatFeed(this._api) {
+    _connections = _api.connectionChanges.listen((service) {
+      if (service == _service) restart();
+    });
+  }
 
-  final StreamMetadataApi api;
-  final StreamingService service;
-  final VoidCallback onConnect;
-
-  @override
-  State<StreamChatOverlay> createState() => _StreamChatOverlayState();
-}
-
-class _StreamChatOverlayState extends State<StreamChatOverlay> {
   static const _waitForLive = Duration(seconds: 15);
+  final StreamMetadataApi _api;
   final _messages = <String, ChatMessage>{};
   late final StreamSubscription<StreamingService> _connections;
   StreamSubscription<ChatEvent>? _twitch;
@@ -36,16 +27,18 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
   String? _status;
   bool _reauthorize = false;
   bool _retry = false;
+  StreamingService? _service;
 
-  bool get _connected => widget.api.connected(widget.service);
+  bool get _connected => _service != null && _api.connected(_service!);
+  bool get needsAccount => !_connected || _reauthorize;
+  Iterable<ChatMessage> get messages => _messages.values.toList().reversed;
+  String? get status =>
+      _status ?? (_messages.isEmpty && !needsAccount ? 'コメントを待っています…' : null);
 
-  @override
-  void initState() {
-    super.initState();
-    _connections = widget.api.connectionChanges.listen((service) {
-      if (service == widget.service) _start();
-    });
-    _start();
+  void watch(StreamingService? service) {
+    if (_service == service) return;
+    _service = service;
+    restart();
   }
 
   @override
@@ -63,38 +56,43 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
     _twitch = null;
   }
 
-  void _start() {
+  void restart() {
     _stop();
-    setState(() {
-      _messages.clear();
-      _page = null;
-      _broadcasts = [];
-      _broadcast = null;
-      _status = _connected ? 'コメントに接続しています…' : null;
-      _reauthorize = _retry = false;
-    });
+    _messages.clear();
+    _page = null;
+    _broadcasts = [];
+    _broadcast = null;
+    _status = _connected ? 'コメントに接続しています…' : null;
+    _reauthorize = _retry = false;
+    notifyListeners();
     if (!_connected) return;
-    if (widget.service == StreamingService.twitch) {
-      _twitch = widget.api.twitchChat().listen(
-        (event) => setState(() => _apply(event)),
-        onError: (Object error) => _showError(error),
+    if (_service == StreamingService.twitch) {
+      final generation = _generation;
+      _twitch = _api.twitchChat().listen(
+        (event) {
+          if (!_isCurrent(generation)) return;
+          _apply(event);
+          notifyListeners();
+        },
+        onError: (Object error) {
+          if (_isCurrent(generation)) _showError(error);
+        },
       );
     } else {
       unawaited(_pollYouTube(_generation));
     }
   }
 
-  bool _isCurrent(int generation) => mounted && generation == _generation;
+  bool _isCurrent(int generation) => generation == _generation;
 
   void _selectBroadcast(YouTubeBroadcast broadcast) {
     _stop();
-    setState(() {
-      _broadcast = broadcast;
-      _messages.clear();
-      _page = null;
-      _retry = false;
-      _status = 'コメントに接続しています…';
-    });
+    _broadcast = broadcast;
+    _messages.clear();
+    _page = null;
+    _retry = false;
+    _status = 'コメントに接続しています…';
+    notifyListeners();
     unawaited(_pollYouTube(_generation));
   }
 
@@ -107,24 +105,23 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
     try {
       var broadcast = _broadcast;
       if (broadcast == null) {
-        final choices = await widget.api.youtubeLiveChats();
+        final choices = await _api.youtubeLiveChats();
         if (!_isCurrent(generation)) return;
         broadcast = choices.length == 1 ? choices.single : null;
-        setState(() {
-          _broadcasts = choices;
-          _broadcast = broadcast;
-          _status = switch (choices.length) {
-            0 => 'YouTube のライブチャット開始を待っています…',
-            1 => 'コメントに接続しています…',
-            _ => 'コメントを表示する配信枠を選択',
-          };
-        });
+        _broadcasts = choices;
+        _broadcast = broadcast;
+        _status = switch (choices.length) {
+          0 => 'YouTube のライブチャット開始を待っています…',
+          1 => 'コメントに接続しています…',
+          _ => 'スタジオでコメントを表示する配信枠を選択',
+        };
+        notifyListeners();
         if (broadcast == null) {
           _pollAgain(generation, _waitForLive);
           return;
         }
       }
-      final batch = await widget.api.youtubeChatMessages(
+      final batch = await _api.youtubeChatMessages(
         broadcast.liveChatId!,
         page: _page,
       );
@@ -133,13 +130,12 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
         _waitForNextBroadcast(generation);
         return;
       }
-      setState(() {
-        _page = batch.nextPage;
-        _status = null;
-        for (final event in batch.events) {
-          _apply(event);
-        }
-      });
+      _page = batch.nextPage;
+      _status = null;
+      for (final event in batch.events) {
+        _apply(event);
+      }
+      notifyListeners();
       _pollAgain(generation, batch.interval);
     } catch (error) {
       if (!_isCurrent(generation)) return;
@@ -155,7 +151,8 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
         if (error.reason == 'rateLimitExceeded' ||
             error.status == 429 ||
             (error.status ?? 503) >= 500) {
-          setState(() => _status = 'YouTube に再接続しています…');
+          _status = 'YouTube に再接続しています…';
+          notifyListeners();
           _pollAgain(generation, _waitForLive);
           return;
         }
@@ -165,29 +162,25 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
   }
 
   void _waitForNextBroadcast(int generation) {
-    setState(() {
-      _broadcast = null;
-      _broadcasts = [];
-      _page = null;
-      _messages.clear();
-      _status = 'YouTube のライブチャット開始を待っています…';
-    });
+    _broadcast = null;
+    _broadcasts = [];
+    _page = null;
+    _messages.clear();
+    _status = 'YouTube のライブチャット開始を待っています…';
+    notifyListeners();
     _pollAgain(generation, _waitForLive);
   }
 
   void _showError(Object error) {
-    if (!mounted) return;
-    setState(() {
-      _status = switch (error) {
-        StreamMetadataException(:final message) => message,
-        StateError(:final message) => message,
-        _ => 'コメントを取得できませんでした。',
-      };
-      _reauthorize =
-          error is StreamMetadataException &&
-          error.reason == 'chatScopeRequired';
-      _retry = !_reauthorize;
-    });
+    _status = switch (error) {
+      StreamMetadataException(:final message) => message,
+      StateError(:final message) => message,
+      _ => 'コメントを取得できませんでした。',
+    };
+    _reauthorize =
+        error is StreamMetadataException && error.reason == 'chatScopeRequired';
+    _retry = !_reauthorize;
+    notifyListeners();
   }
 
   void _apply(ChatEvent event) {
@@ -208,8 +201,33 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
     }
   }
 
+  void _prepareAuthorization() {
+    final service = _service;
+    if (_reauthorize && service != null) {
+      _api.disconnect(service);
+    }
+  }
+}
+
+class StreamChatOverlay extends StatelessWidget {
+  const StreamChatOverlay({
+    super.key,
+    required this.feed,
+    required this.service,
+    required this.onConnect,
+  });
+
+  final StreamChatFeed feed;
+  final StreamingService service;
+  final VoidCallback onConnect;
+
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: feed,
+    builder: (context, _) => _panel(context),
+  );
+
+  Widget _panel(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) => Align(
       alignment: Alignment.bottomRight,
       child: Container(
@@ -234,15 +252,15 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        _broadcast?.title ?? '${widget.service.label} のコメント',
+                        feed._broadcast?.title ?? '${service.label} のコメント',
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.labelMedium,
                       ),
                     ),
-                    if (_broadcasts.length > 1)
+                    if (feed._broadcasts.length > 1)
                       PopupMenuButton<YouTubeBroadcast>(
                         tooltip: '配信枠を選択',
-                        onSelected: _selectBroadcast,
+                        onSelected: feed._selectBroadcast,
                         iconSize: 17,
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(
@@ -250,7 +268,7 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
                           maxWidth: 280,
                         ),
                         itemBuilder: (_) => [
-                          for (final broadcast in _broadcasts)
+                          for (final broadcast in feed._broadcasts)
                             PopupMenuItem(
                               value: broadcast,
                               child: Text(
@@ -272,25 +290,23 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
   );
 
   Widget _body(BuildContext context) {
-    final messages = _messages.values.toList().reversed.toList();
-    final canConnect = !_connected || _reauthorize;
-    final status =
-        _status ?? (messages.isEmpty && !canConnect ? 'コメントを待っています…' : null);
+    final canConnect = feed.needsAccount;
+    final status = feed.status;
     return ListView(
-      reverse: !canConnect && !_retry && status == null,
+      reverse: !canConnect && !feed._retry && status == null,
       padding: const EdgeInsets.symmetric(vertical: 4),
       children: [
         if (status != null)
           Text(status, style: Theme.of(context).textTheme.bodySmall),
-        if (canConnect || _retry)
+        if (canConnect || feed._retry)
           Align(
             alignment: Alignment.centerLeft,
             child: TextButton(
-              onPressed: canConnect ? _connect : _start,
+              onPressed: canConnect ? _connect : feed.restart,
               child: Text(canConnect ? 'アカウントに接続' : '再試行'),
             ),
           ),
-        for (final message in messages)
+        for (final message in feed.messages)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 2),
             child: Text.rich(
@@ -314,7 +330,7 @@ class _StreamChatOverlayState extends State<StreamChatOverlay> {
   }
 
   void _connect() {
-    if (_reauthorize) widget.api.disconnect(widget.service);
-    widget.onConnect();
+    feed._prepareAuthorization();
+    onConnect();
   }
 }

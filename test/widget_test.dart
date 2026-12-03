@@ -7,6 +7,75 @@ import 'package:obs_flutter/main.dart';
 import 'package:obs_flutter/src/models.dart';
 
 void main() {
+  testWidgets(
+    'Android screen capture controls the floating studio through the platform',
+    (tester) async {
+      final calls = <MethodCall>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('obs_flutter/events'),
+        (_) async => null,
+      );
+      messenger.setMockMethodCallHandler(studioChannel, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'load' => jsonEncode({
+            'scenes': [const Scene('画面', CaptureSource.screen, '').toJson()],
+            'packs': [],
+          }),
+          'activate' => 1,
+          'showFloatingStudio' => true,
+          _ => null,
+        };
+      });
+      await tester.pumpWidget(const StudioApp());
+      await tester.pumpAndSettle();
+      expect(find.text('他のアプリの上に表示'), findsNothing);
+      await tester.ensureVisible(find.text('キャプチャを開始'));
+      await tester.tap(find.text('キャプチャを開始'));
+      await tester.pumpAndSettle();
+      final enable = find.text('他のアプリの上に表示');
+      await tester.ensureVisible(enable);
+      await tester.tap(enable);
+      await tester.pumpAndSettle();
+      expect(
+        calls.where((call) => call.method == 'showFloatingStudio'),
+        hasLength(1),
+      );
+      expect(find.text('重ねて表示を終了'), findsOneWidget);
+
+      await messenger.handlePlatformMessage(
+        'obs_flutter/events',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'type': 'floatingStudioAction',
+          'action': 'mute',
+        }),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(
+        calls.singleWhere((call) => call.method == 'mute').arguments,
+        isTrue,
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(
+        calls
+            .lastWhere((call) => call.method == 'updateFloatingStudio')
+            .arguments,
+        containsPair('muted', true),
+      );
+      final close = find.text('重ねて表示を終了');
+      await tester.ensureVisible(close);
+      await tester.tap(close);
+      await tester.pumpAndSettle();
+      expect(
+        calls.where((call) => call.method == 'hideFloatingStudio'),
+        hasLength(1),
+      );
+    },
+  );
+
   testWidgets('one-tap installation adds the bundled scenes to the studio', (
     tester,
   ) async {

@@ -17,6 +17,7 @@ import 'src/stream_metadata.dart';
 
 const studioChannel = MethodChannel('obs_flutter/studio');
 const studioEvents = EventChannel('obs_flutter/events');
+const _studioWindow = MethodChannel('obs_flutter/window');
 const studioAccent = Color(0xff83efc9);
 const studioPanel = Color(0xff1a2224);
 
@@ -55,10 +56,12 @@ class _StudioPageState extends State<StudioPage> {
   final _scenes = [const Scene('カメラ', CaptureSource.back, '')];
   final _packs = <PluginPack>[];
   final _metadata = StreamMetadataApi();
+  late final StreamChatFeed _chat;
   List<Map<Object?, Object?>> _clips = [];
   late final StreamSubscription<dynamic> _events;
   late final DesktopStudio? _desktop;
   AppLifecycleListener? _lifecycle;
+  Timer? _floatingStudioUpdate;
   OutputSettings _settings = const OutputSettings();
   String _streamKey = '';
   String _stream = 'idle';
@@ -70,6 +73,8 @@ class _StudioPageState extends State<StudioPage> {
   bool _capturing = false;
   bool _recording = false;
   bool _chatVisible = false;
+  bool _floatingStudio = false;
+  bool _studioPinned = false;
   bool _muted = false;
   double _gain = 1;
   bool _busy = true;
@@ -77,10 +82,12 @@ class _StudioPageState extends State<StudioPage> {
 
   Scene get _scene => _scenes[_selected];
   bool get _outputActive => _stream != 'idle' || _recording;
+  StreamingService get _service => StreamingService.forServer(_settings.server);
 
   @override
   void initState() {
     super.initState();
+    _chat = StreamChatFeed(_metadata)..addListener(_syncFloatingStudio);
     final desktopPlatform = {
       TargetPlatform.windows,
       TargetPlatform.linux,
@@ -110,6 +117,8 @@ class _StudioPageState extends State<StudioPage> {
   @override
   void dispose() {
     unawaited(_events.cancel());
+    _floatingStudioUpdate?.cancel();
+    _chat.dispose();
     _metadata.close();
     _lifecycle?.dispose();
     if (_desktop case final desktop?) unawaited(desktop.dispose());
@@ -168,8 +177,21 @@ class _StudioPageState extends State<StudioPage> {
 
   void _onEvent(dynamic event) {
     if (!mounted || event is! Map) return;
+    final type = event['type'];
+    if (type == 'floatingStudioAction') {
+      if (!_floatingStudio) return;
+      switch (event['action']) {
+        case 'stream':
+          if (!_busy && _stream != 'stopping') unawaited(_streamAction());
+        case 'record':
+          unawaited(_recordAction());
+        case 'mute':
+          unawaited(_muteAction());
+      }
+      return;
+    }
     setState(() {
-      switch (event['type']) {
+      switch (type) {
         case 'engine':
           _notice = event['message'] as String?;
         case 'stream':
@@ -185,9 +207,17 @@ class _StudioPageState extends State<StudioPage> {
           _recording = false;
           _stream = 'idle';
           _bitrate = 0;
+          _floatingStudio = false;
+        case 'floatingStudioClosed':
+          _floatingStudio = false;
       }
       if (event['message'] case final String message) _notice = message;
     });
+    if (type == 'captureStopped' || type == 'floatingStudioClosed') {
+      _syncChatFeed();
+    }
+    if (type == 'captureStopped') unawaited(_unpinStudio());
+    if (type != 'bitrate') _syncFloatingStudio();
     if (_tab == 1 &&
         (event['type'] == 'recording' || event['type'] == 'captureStopped')) {
       unawaited(_loadClips());
@@ -200,6 +230,7 @@ class _StudioPageState extends State<StudioPage> {
       _busy = true;
       _notice = null;
     });
+    _syncFloatingStudio();
     try {
       await action();
     } on PlatformException catch (error) {
@@ -209,7 +240,10 @@ class _StudioPageState extends State<StudioPage> {
     } catch (_) {
       _notice = '操作に失敗しました。もう一度試してください。';
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+        _syncFloatingStudio();
+      }
     }
   }
 
@@ -218,6 +252,9 @@ class _StudioPageState extends State<StudioPage> {
       await _invoke<void>('deactivate');
       _capturing = false;
       _texture = null;
+      _floatingStudio = false;
+      _syncChatFeed();
+      await _unpinStudio();
     } else {
       _texture = await _invoke<int>('activate', {
         ..._settings.encoder,
@@ -249,6 +286,7 @@ class _StudioPageState extends State<StudioPage> {
       await _invoke<void>('deactivate');
       _capturing = false;
       _texture = null;
+      await _unpinStudio();
     } else {
       await _invoke<void>('scene', next.toJson());
     }
@@ -322,6 +360,7 @@ class _StudioPageState extends State<StudioPage> {
     await _run(() async {
       _settings = value.$1;
       _streamKey = value.$2;
+      _syncChatFeed();
       await _save();
     });
     if (startStreaming &&
@@ -358,6 +397,99 @@ class _StudioPageState extends State<StudioPage> {
         }
       }
     });
+  }
+
+  Future<void> _recordAction() => _run(() async {
+    if (_capturing) {
+      await _invoke<void>(_recording ? 'stopRecord' : 'startRecord');
+    }
+  });
+
+  Future<void> _muteAction() => _run(() async {
+    if (_capturing) await _invoke<void>('mute', !_muted);
+    _muted = !_muted;
+  });
+
+  void _syncChatFeed() {
+    final monitor = _floatingStudio || (_chatVisible && _tab == 0);
+    final service = _service;
+    _chat.watch(monitor && service != StreamingService.custom ? service : null);
+  }
+
+  Map<String, Object?> get _floatingStudioContent => {
+    'stream': _stream,
+    'recording': _recording,
+    'muted': _muted,
+    'busy': _busy,
+    'canStartStream': _streamKey.isNotEmpty && _settings.server.isNotEmpty,
+    'notice': _notice,
+    'chatStatus': _service == StreamingService.custom
+        ? null
+        : _chat.status ?? (_chat.needsAccount ? 'スタジオで配信アカウントに接続' : null),
+    'messages': [
+      for (final message in _chat.messages.take(4))
+        [
+          if (message.author.isNotEmpty)
+            message.author.characters.take(45).string,
+          message.text.characters.take(160).string,
+        ].join('  '),
+    ],
+  };
+
+  void _syncFloatingStudio() {
+    if (!_floatingStudio || _floatingStudioUpdate?.isActive == true) return;
+    _floatingStudioUpdate = Timer(const Duration(milliseconds: 120), () async {
+      if (!mounted || !_floatingStudio) return;
+      try {
+        await _invoke<void>('updateFloatingStudio', _floatingStudioContent);
+      } on PlatformException catch (error) {
+        if (!mounted) return;
+        setState(() {
+          _floatingStudio = false;
+          _notice = error.message ?? 'フローティングスタジオを更新できませんでした。';
+        });
+        _syncChatFeed();
+      }
+    });
+  }
+
+  Future<void> _toggleFloatingStudio() => _run(() async {
+    if (_floatingStudio) {
+      await _invoke<void>('hideFloatingStudio');
+      _floatingStudio = false;
+    } else {
+      final shown = await _invoke<bool>(
+        'showFloatingStudio',
+        _floatingStudioContent,
+      );
+      if (!mounted) return;
+      _floatingStudio = shown == true && _capturing;
+      if (_floatingStudio) {
+        _chatVisible = true;
+      } else if (_capturing) {
+        _notice = 'フローティングスタジオの表示を許可してください。';
+      }
+    }
+    _syncChatFeed();
+  });
+
+  Future<void> _toggleStudioPin() => _run(() async {
+    final pin = !_studioPinned;
+    await _studioWindow.invokeMethod<void>('keepAbove', pin);
+    _studioPinned = pin;
+    if (!_capturing) await _unpinStudio();
+  });
+
+  Future<void> _unpinStudio() async {
+    if (!_studioPinned) return;
+    try {
+      await _studioWindow.invokeMethod<void>('keepAbove', false);
+      if (mounted) setState(() => _studioPinned = false);
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _notice = error.message ?? '最前面表示を解除できませんでした。');
+      }
+    }
   }
 
   Future<void> _loadClips() async {
@@ -484,6 +616,7 @@ class _StudioPageState extends State<StudioPage> {
         selectedIndex: _tab,
         onDestinationSelected: (index) {
           setState(() => _tab = index);
+          _syncChatFeed();
           if (index == 1) unawaited(_loadClips());
         },
         destinations: const [
@@ -505,7 +638,7 @@ class _StudioPageState extends State<StudioPage> {
   }
 
   Widget _studio(bool enabled) {
-    final service = StreamingService.forServer(_settings.server);
+    final service = _service;
     final showChat = _chatVisible && service != StreamingService.custom;
     final preview = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -531,7 +664,10 @@ class _StudioPageState extends State<StudioPage> {
                 isSelected: showChat,
                 icon: const Icon(Icons.chat_bubble_outline),
                 selectedIcon: const Icon(Icons.chat_bubble),
-                onPressed: () => setState(() => _chatVisible = !_chatVisible),
+                onPressed: () {
+                  setState(() => _chatVisible = !_chatVisible);
+                  _syncChatFeed();
+                },
               ),
           ],
         ),
@@ -571,7 +707,7 @@ class _StudioPageState extends State<StudioPage> {
                   if (showChat)
                     StreamChatOverlay(
                       key: ValueKey(service),
-                      api: _metadata,
+                      feed: _chat,
                       service: service,
                       onConnect: () => _editStreamInfo(service),
                     ),
@@ -597,17 +733,30 @@ class _StudioPageState extends State<StudioPage> {
               label: Text(_capturing ? 'キャプチャを停止' : 'キャプチャを開始'),
             ),
             OutlinedButton.icon(
-              onPressed: enabled
-                  ? () => _run(() async {
-                      if (_capturing) {
-                        await _invoke<void>('mute', !_muted);
-                      }
-                      _muted = !_muted;
-                    })
-                  : null,
+              onPressed: enabled ? _muteAction : null,
               icon: Icon(_muted ? Icons.mic_off_outlined : Icons.mic_none),
               label: Text(_muted ? 'ミュート中' : 'マイク'),
             ),
+            if (defaultTargetPlatform == TargetPlatform.android &&
+                _capturing &&
+                _scene.source == CaptureSource.screen)
+              OutlinedButton.icon(
+                onPressed: enabled ? _toggleFloatingStudio : null,
+                icon: Icon(
+                  _floatingStudio ? Icons.close : Icons.layers_outlined,
+                ),
+                label: Text(_floatingStudio ? '重ねて表示を終了' : '他のアプリの上に表示'),
+              ),
+            if (_desktop != null &&
+                (_studioPinned ||
+                    (_capturing && _scene.source == CaptureSource.screen)))
+              OutlinedButton.icon(
+                onPressed: enabled ? _toggleStudioPin : null,
+                icon: Icon(
+                  _studioPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                ),
+                label: Text(_studioPinned ? '最前面表示を解除' : 'スタジオを最前面に表示'),
+              ),
           ],
         ),
         const SizedBox(height: 8),
@@ -625,13 +774,7 @@ class _StudioPageState extends State<StudioPage> {
             const SizedBox(width: 8),
             Expanded(
               child: FilledButton.tonalIcon(
-                onPressed: enabled && _capturing
-                    ? () => _run(() async {
-                        await _invoke<void>(
-                          _recording ? 'stopRecord' : 'startRecord',
-                        );
-                      })
-                    : null,
+                onPressed: enabled && _capturing ? _recordAction : null,
                 icon: Icon(_recording ? Icons.stop : Icons.fiber_manual_record),
                 label: Text(_recording ? '録画停止' : '録画開始'),
               ),

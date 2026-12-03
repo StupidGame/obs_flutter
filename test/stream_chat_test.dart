@@ -170,12 +170,12 @@ void main() {
       final polls = <String?>[];
       final api = StreamMetadataApi(
         client: MockClient((request) async {
-          expect(request.headers['authorization'], 'Bearer youtube-token');
+          expectSync(request.headers['authorization'], 'Bearer youtube-token');
           if (request.url.path.endsWith('/liveBroadcasts')) {
             final params = request.url.queryParameters;
             if (params['mine'] == 'true') return _json({'items': []});
-            expect(params['broadcastStatus'], 'active');
-            expect(params['mine'], isNull);
+            expectSync(params['broadcastStatus'], 'active');
+            expectSync(params['mine'], isNull);
             return _json({
               'items': [
                 {
@@ -186,8 +186,8 @@ void main() {
               ],
             });
           }
-          expect(request.url.path, '/youtube/v3/liveChat/messages');
-          expect(request.url.queryParameters['liveChatId'], 'live-chat');
+          expectSync(request.url.path, '/youtube/v3/liveChat/messages');
+          expectSync(request.url.queryParameters['liveChatId'], 'live-chat');
           polls.add(request.url.queryParameters['pageToken']);
           return _json({
             'pollingIntervalMillis': 6000,
@@ -222,17 +222,20 @@ void main() {
       );
       addTearDown(api.close);
       await api.connectYouTube('youtube-token');
+      final feed = StreamChatFeed(api);
+      addTearDown(feed.dispose);
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: StreamChatOverlay(
-              api: api,
+              feed: feed,
               service: StreamingService.youtube,
               onConnect: () {},
             ),
           ),
         ),
       );
+      feed.watch(StreamingService.youtube);
       await tester.pumpAndSettle();
       expect(find.text('テスト配信'), findsOneWidget);
       expect(find.text('視聴者  こんばんは'), findsOneWidget);
@@ -244,8 +247,11 @@ void main() {
       expect(polls, [null, 'next-page']);
       expect(find.text('視聴者  こんばんは'), findsNothing);
       await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 6));
+      expect(polls, [null, 'next-page', 'next-page']);
+      feed.watch(null);
       await tester.pump(const Duration(seconds: 10));
-      expect(polls, hasLength(2));
+      expect(polls, hasLength(3));
     },
   );
 }

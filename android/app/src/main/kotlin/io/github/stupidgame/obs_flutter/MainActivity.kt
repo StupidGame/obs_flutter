@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ResultReceiver
+import android.provider.Settings
 import android.view.Surface
 import androidx.core.content.FileProvider
 import com.pedro.common.ConnectChecker
@@ -53,6 +54,9 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
     private var events: EventChannel.EventSink? = null
     private var pendingCapture: Pair<Capture, MethodChannel.Result>? = null
     private var pendingImport: MethodChannel.Result? = null
+    private var pendingFloatingStudio: Pair<Map<*, *>, MethodChannel.Result>? = null
+    private var floatingStudio: ScreenStudioOverlay? = null
+    private var resumed = false
     private var texture: TextureRegistry.SurfaceTextureEntry? = null
     private var surface: Surface? = null
     private var stream: RtmpStream? = null
@@ -145,6 +149,15 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
                     stopRecord()
                     result.success(null)
                 }
+                "showFloatingStudio" -> requestFloatingStudio(call.arguments as Map<*, *>, result)
+                "updateFloatingStudio" -> {
+                    floatingStudio?.update(call.arguments as Map<*, *>)
+                    result.success(null)
+                }
+                "hideFloatingStudio" -> {
+                    hideFloatingStudio()
+                    result.success(null)
+                }
                 "recordings" -> result.success(
                     recordings.listFiles().orEmpty()
                         .filter { it.extension == "mp4" && it.isFile }
@@ -202,6 +215,16 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
 
     override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(code, resultCode, data)
+        if (code == FLOATING_STUDIO_REQUEST) {
+            val (state, result) = pendingFloatingStudio ?: return
+            pendingFloatingStudio = null
+            try {
+                result.success(showFloatingStudio(state))
+            } catch (_: Exception) {
+                result.error("overlay", "フローティングスタジオを表示できませんでした。", null)
+            }
+            return
+        }
         if (code == PLUGIN_REQUEST) {
             val result = pendingImport ?: return
             pendingImport = null
@@ -357,6 +380,10 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
     }
 
     private fun closeCapture(message: String? = null) {
+        hideFloatingStudio()
+        val pendingOverlay = pendingFloatingStudio?.second
+        pendingFloatingStudio = null
+        pendingOverlay?.success(false)
         val engine = stream
         runCatching { stopRecord() }
         runCatching { stopStream() }
@@ -515,6 +542,64 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
         startActivity(Intent.createChooser(intent, null))
     }
 
+    private fun requestFloatingStudio(state: Map<*, *>, result: MethodChannel.Result) {
+        check(capture?.source == "screen" && projection != null && pendingFloatingStudio == null)
+        if (Settings.canDrawOverlays(this)) {
+            result.success(showFloatingStudio(state))
+            return
+        }
+        pendingFloatingStudio = state to result
+        try {
+            startActivityForResult(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+                FLOATING_STUDIO_REQUEST,
+            )
+        } catch (_: Exception) {
+            pendingFloatingStudio = null
+            result.error("overlay", "設定で「他のアプリの上に表示」を許可してください。", null)
+        }
+    }
+
+    private fun showFloatingStudio(state: Map<*, *>): Boolean {
+        if (capture?.source != "screen" || projection == null || !Settings.canDrawOverlays(this)) {
+            return false
+        }
+        val panel = floatingStudio ?: ScreenStudioOverlay(this) { action ->
+            when (action) {
+                "close" -> hideFloatingStudio()
+                "open" -> startActivity(Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+                else -> emit("floatingStudioAction", "action" to action)
+            }
+        }
+        panel.update(state)
+        panel.show(visible = !resumed)
+        floatingStudio = panel
+        return true
+    }
+
+    private fun hideFloatingStudio() {
+        val panel = floatingStudio ?: return
+        floatingStudio = null
+        panel.close()
+        emit("floatingStudioClosed")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        if (Settings.canDrawOverlays(this)) floatingStudio?.setVisible(false)
+        else hideFloatingStudio()
+    }
+
+    override fun onPause() {
+        resumed = false
+        if (Settings.canDrawOverlays(this)) floatingStudio?.setVisible(true)
+        else hideFloatingStudio()
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         if (capture?.source?.let { it != "screen" } == true) {
@@ -531,6 +616,7 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
         const val PERMISSIONS = 5101
         const val SCREEN_REQUEST = 5102
         const val PLUGIN_REQUEST = 5103
+        const val FLOATING_STUDIO_REQUEST = 5104
         const val MAX_PACK_BYTES = 64 * 1024
     }
 }

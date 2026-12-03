@@ -1,6 +1,10 @@
 #include "flutter_window.h"
 
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -26,6 +30,27 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  auto window = GetHandle();
+  flutter::MethodChannel<flutter::EncodableValue> window_channel(
+      flutter_controller_->engine()->messenger(), "obs_flutter/window",
+      &flutter::StandardMethodCodec::GetInstance());
+  window_channel.SetMethodCallHandler(
+      [window](const auto& call, auto result) {
+        if (call.method_name() != "keepAbove") {
+          result->NotImplemented();
+          return;
+        }
+        const auto* argument = call.arguments();
+        const auto* keep_above = argument ? std::get_if<bool>(argument) : nullptr;
+        if (keep_above == nullptr ||
+            !SetWindowPos(window, *keep_above ? HWND_TOPMOST : HWND_NOTOPMOST,
+                          0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+          result->Error("window");
+          return;
+        }
+        result->Success();
+      });
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();

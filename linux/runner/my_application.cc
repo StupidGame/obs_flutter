@@ -19,6 +19,27 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
+static void studio_window_call(FlMethodChannel* channel, FlMethodCall* call,
+                               gpointer user_data) {
+  if (g_strcmp0(fl_method_call_get_name(call), "keepAbove") != 0) {
+    fl_method_call_respond_not_implemented(call, nullptr);
+    return;
+  }
+#ifdef GDK_WINDOWING_X11
+  auto* window = GTK_WINDOW(user_data);
+  FlValue* argument = fl_method_call_get_args(call);
+  if (argument != nullptr && fl_value_get_type(argument) == FL_VALUE_TYPE_BOOL &&
+      GDK_IS_X11_DISPLAY(gtk_widget_get_display(GTK_WIDGET(window)))) {
+    gtk_window_set_keep_above(window, fl_value_get_bool(argument));
+    fl_method_call_respond_success(call, nullptr, nullptr);
+    return;
+  }
+#endif
+  fl_method_call_respond_error(call, "window",
+                              "最前面表示には X11 が必要です。",
+                              nullptr, nullptr);
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -74,6 +95,15 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_autoptr(FlMethodChannel) window_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "obs_flutter/window", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(window_channel, studio_window_call,
+                                           window, nullptr);
+  g_object_set_data_full(G_OBJECT(window), "studio-window-channel",
+                         g_steal_pointer(&window_channel), g_object_unref);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
