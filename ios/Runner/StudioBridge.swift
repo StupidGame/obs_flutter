@@ -40,6 +40,7 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
     private var currentSource: String?
     private var overlay: TextScreenObject?
     private var replayKitStarted = false
+    private var urlSource: UrlVideoSource?
     private var closing = false
     private var recorder: StreamRecorder?
     private var recordingURL: URL?
@@ -118,6 +119,16 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
                     await mixer.setAudioMixerSettings(audio)
                 }
                 result(nil)
+            case "gain":
+                if let mixer {
+                    let gain = Float(call.arguments as? Double ?? 1)
+                    var audio = await mixer.audioMixerSettings
+                    var microphone = audio.tracks[0] ?? .default
+                    microphone.volume = min(1, max(0, gain))
+                    audio.tracks[0] = microphone
+                    await mixer.setAudioMixerSettings(audio)
+                }
+                result(nil)
             case "startStream":
                 guard let server = args["server"] as? String, let key = args["key"] as? String else {
                     throw StudioError.invalidArguments
@@ -158,10 +169,11 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
         #else
         let settings = try Capture(args)
         let isScreen = settings.source == "screen"
+        let isCamera = settings.source == "front" || settings.source == "back"
         guard await AVCaptureDevice.requestAccess(for: .audio) else {
             throw StudioError.permissionDenied
         }
-        if !isScreen, !(await AVCaptureDevice.requestAccess(for: .video)) {
+        if isCamera, !(await AVCaptureDevice.requestAccess(for: .video)) {
             throw StudioError.permissionDenied
         }
         guard UIApplication.shared.applicationState != .background else { throw StudioError.unavailable }
@@ -175,14 +187,17 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
             try audioSession.setCategory(.playAndRecord, mode: .videoRecording, options: [.defaultToSpeaker])
             try audioSession.setActive(true)
             await mixer.setAudioMixerSettings(AudioMixerSettings(
-                sampleRate: 48000, channels: 1, isMuted: args["muted"] as? Bool ?? false
+                sampleRate: 48000, channels: 1, isMuted: args["muted"] as? Bool ?? false,
+                tracks: [0: AudioMixerTrackSettings(volume: Float(args["gain"] as? Double ?? 1))]
             ))
             await mixer.setVideoMixerSettings(VideoMixerSettings(mode: .offscreen))
             overlay = try await Self.prepareScreen(mixer, size: settings.size, text: args["overlay"] as? String ?? "")
-            if !isScreen {
+            if isCamera {
                 await mixer.setSessionPreset(settings.size.width > 1280 || settings.size.height > 1280 ? .hd1920x1080 : .hd1280x720)
                 await mixer.setVideoOrientation(settings.portrait ? .portrait : .landscapeRight)
                 try await attachCamera(mixer, source: settings.source)
+            }
+            if !isScreen {
                 guard let microphone = AVCaptureDevice.default(for: .audio) else { throw StudioError.unavailable }
                 try await mixer.attachAudio(microphone)
             }
@@ -190,6 +205,16 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
             await mixer.startRunning()
             if isScreen {
                 try await startScreen(mixer)
+            } else if settings.source == "media" {
+                guard let text = args["url"] as? String, let url = URL(string: text),
+                      ["http", "https"].contains(url.scheme ?? ""), url.host != nil,
+                      url.user == nil else { throw StudioError.invalidArguments }
+                urlSource = UrlVideoSource(url: url, mixer: mixer) { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.mixer === mixer else { return }
+                        await self.closeCapture(message: "動画 URL の映像を再生できませんでした。")
+                    }
+                }
             }
             guard self.mixer === mixer else { throw StudioError.unavailable }
         } catch {
@@ -294,6 +319,8 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
         await stopStream()
         await stopRecord()
         await stopReplayKit()
+        urlSource?.close()
+        urlSource = nil
         await mixer.stopRunning()
         self.mixer = nil
         settings = nil
@@ -510,6 +537,76 @@ final class StudioBridge: NSObject, FlutterStreamHandler, UIDocumentPickerDelega
         } catch {
             result?(FlutterError(code: "plugin", message: "プラグインファイルを読み込めません（最大64 KB）。", details: nil))
         }
+    }
+}
+
+@MainActor
+private final class UrlVideoSource: NSObject {
+    private let mixer: MediaMixer
+    private let player: AVPlayer
+    private let item: AVPlayerItem
+    private let video: AVPlayerItemVideoOutput
+    private var ticker: CADisplayLink?
+    private var status: NSKeyValueObservation?
+
+    init(url: URL, mixer: MediaMixer, onFailure: @escaping @MainActor () -> Void) {
+        self.mixer = mixer
+        item = AVPlayerItem(url: url)
+        player = AVPlayer(playerItem: item)
+        video = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ])
+        super.init()
+        item.add(video)
+        player.isMuted = true
+        status = item.observe(\.status, options: [.new]) { item, _ in
+            if item.status == .failed { Task { @MainActor in onFailure() } }
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(restart(_:)), name: .AVPlayerItemDidPlayToEndTime, object: item
+        )
+        let displayLink = CADisplayLink(target: self, selector: #selector(frame))
+        displayLink.preferredFramesPerSecond = 30
+        displayLink.add(to: .main, forMode: .common)
+        ticker = displayLink
+        player.play()
+    }
+
+    @objc private func restart(_ notification: Notification) {
+        player.seek(to: .zero)
+        player.play()
+    }
+
+    @objc private func frame() {
+        let time = video.itemTime(forHostTime: CACurrentMediaTime())
+        guard video.hasNewPixelBuffer(forItemTime: time),
+              let pixelBuffer = video.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &format
+        ) == noErr, let format else { return }
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescription: format,
+            sampleTiming: &timing, sampleBufferOut: &sample
+        ) == noErr, let sample else { return }
+        Task { await mixer.append(sample) }
+    }
+
+    func close() {
+        ticker?.invalidate()
+        ticker = nil
+        status?.invalidate()
+        status = nil
+        NotificationCenter.default.removeObserver(self)
+        player.pause()
+        item.remove(video)
+        player.replaceCurrentItem(with: nil)
     }
 }
 

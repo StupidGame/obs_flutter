@@ -46,3 +46,7 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Keep only the encrypted distribution keystore in Git.
+/signing/*
+!/signing/android-release.p12.enc

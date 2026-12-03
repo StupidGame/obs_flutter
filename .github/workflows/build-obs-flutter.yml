@@ -61,6 +61,7 @@ jobs:
       - name: Build APK
         env:
           KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_KEYSTORE_BASE64 || '' }}
+          OBS_ANDROID_SIGNING_PASSPHRASE: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_SIGNING_PASSPHRASE || '' }}
           OBS_ANDROID_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_STORE_PASSWORD || '' }}
           OBS_ANDROID_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_KEY_ALIAS || '' }}
           OBS_ANDROID_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_KEY_PASSWORD || '' }}
@@ -78,8 +79,18 @@ jobs:
                 exit 1
               fi
             done
+          elif [[ -n "$OBS_ANDROID_SIGNING_PASSPHRASE" ]]; then
+            umask 077
+            export OBS_ANDROID_KEYSTORE="$RUNNER_TEMP/obs-flutter.p12"
+            trap 'rm -f "$OBS_ANDROID_KEYSTORE"' EXIT
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+              -in signing/android-release.p12.enc -out "$OBS_ANDROID_KEYSTORE" \
+              -pass env:OBS_ANDROID_SIGNING_PASSPHRASE
+            export OBS_ANDROID_KEY_ALIAS=obs-flutter
+            export OBS_ANDROID_STORE_PASSWORD="$OBS_ANDROID_SIGNING_PASSPHRASE"
+            export OBS_ANDROID_KEY_PASSWORD="$OBS_ANDROID_SIGNING_PASSPHRASE"
           fi
-          unset KEYSTORE_BASE64
+          unset KEYSTORE_BASE64 OBS_ANDROID_SIGNING_PASSPHRASE
           flutter build apk --release --build-number="$GITHUB_RUN_NUMBER"
       - name: Verify and package APK
         shell: bash
@@ -134,3 +145,96 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           path: dist/
+
+
+  windows:
+    name: Windows desktop
+    needs: validate
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build windows --release --build-number=$env:GITHUB_RUN_NUMBER
+      - name: Package Windows
+        shell: pwsh
+        run: |
+          $bundle = "build/windows/x64/runner/Release"
+          if (!(Test-Path "$bundle/obs_flutter.exe")) { throw "Windows executable is missing" }
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt -Destination $bundle
+          Compress-Archive -Path "$bundle/*" -DestinationPath OBS-Flutter-Windows-x64.zip
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: OBS-Flutter-Windows
+          if-no-files-found: error
+          retention-days: 14
+          path: OBS-Flutter-Windows-x64.zip
+
+  linux:
+    name: Linux desktop
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Linux build and capture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev ffmpeg xvfb xauth fonts-noto-cjk
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Exercise the desktop capture and recording pipeline
+        run: |
+          export XDG_DATA_HOME="$RUNNER_TEMP/obs-flutter-test"
+          OBS_DESKTOP_INTEGRATION=1 xvfb-run -a flutter test test/desktop_capture_test.dart
+      - run: flutter build linux --release --build-number="$GITHUB_RUN_NUMBER"
+      - name: Package Linux
+        run: |
+          set -euo pipefail
+          bundle=build/linux/x64/release/bundle
+          test -x "$bundle/obs_flutter"
+          cp LICENSE THIRD_PARTY_NOTICES.txt "$bundle"
+          tar -czf OBS-Flutter-Linux-x64.tar.gz -C "$bundle" .
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: OBS-Flutter-Linux
+          if-no-files-found: error
+          retention-days: 14
+          path: OBS-Flutter-Linux-x64.tar.gz
+
+  macos:
+    name: macOS desktop
+    needs: validate
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build macos --release --build-number="$GITHUB_RUN_NUMBER"
+      - name: Package macOS
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/obs-macos"
+          ditto build/macos/Build/Products/Release/obs_flutter.app "$RUNNER_TEMP/obs-macos/OBS Flutter.app"
+          cp LICENSE THIRD_PARTY_NOTICES.txt "$RUNNER_TEMP/obs-macos/"
+          ditto -c -k --sequesterRsrc "$RUNNER_TEMP/obs-macos" OBS-Flutter-macOS.zip
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: OBS-Flutter-macOS
+          if-no-files-found: error
+          retention-days: 14
+          path: OBS-Flutter-macOS.zip

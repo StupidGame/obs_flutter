@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:obs_flutter/main.dart';
@@ -85,6 +86,105 @@ void main() {
       expect(data['packs'], hasLength(1));
       expect(data['packs'].single['version'], '1.1.0');
       expect(data['scenes'], hasLength(4));
+    },
+  );
+
+  testWidgets(
+    'Twitch preset starts publishing without persisting the stream key',
+    (tester) async {
+      String? saved;
+      Map<Object?, Object?>? published;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('obs_flutter/events'),
+        (_) async => null,
+      );
+      messenger.setMockMethodCallHandler(studioChannel, (call) async {
+        switch (call.method) {
+          case 'load':
+            return null;
+          case 'activate':
+            return 1;
+          case 'save':
+            saved = call.arguments as String;
+            return null;
+          case 'startStream':
+            published = call.arguments as Map<Object?, Object?>;
+            return null;
+          default:
+            throw MissingPluginException(call.method);
+        }
+      });
+      await tester.pumpWidget(const StudioApp());
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('配信開始'));
+      await tester.tap(find.text('配信開始'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('YouTube Live'));
+      await tester.tap(find.text('YouTube Live'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Twitch').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'ストリームキー'),
+        'example-test-key',
+      );
+      await tester.tap(find.text('保存して配信'));
+      await tester.pumpAndSettle();
+      expect(published?['server'], StreamingService.twitch.server);
+      expect(published?['key'], 'example-test-key');
+      expect(saved, isNot(contains('example-test-key')));
+    },
+  );
+
+  testWidgets(
+    'moving a scene changes the saved order and keeps the active scene',
+    (tester) async {
+      String? saved;
+      final scene = Scene(
+        'ニュース',
+        CaptureSource.media,
+        '',
+        url: 'https://example.net/live.m3u8',
+      );
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('obs_flutter/events'),
+        (_) async => null,
+      );
+      messenger.setMockMethodCallHandler(studioChannel, (call) async {
+        if (call.method == 'load') {
+          return jsonEncode({
+            'scenes': [
+              const Scene('カメラ', CaptureSource.back, '').toJson(),
+              scene.toJson(),
+            ],
+            'packs': [],
+            'output': const OutputSettings().toJson(),
+          });
+        }
+        if (call.method == 'save') {
+          saved = call.arguments as String;
+          return null;
+        }
+        throw MissingPluginException(call.method);
+      });
+      await tester.pumpWidget(const StudioApp());
+      await tester.pumpAndSettle();
+      final menu = find.byTooltip('シーンの操作').last;
+      await tester.ensureVisible(menu);
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('上に移動'));
+      await tester.pumpAndSettle();
+      final data = jsonDecode(saved!) as Map<String, dynamic>;
+      expect(data['scenes'].first['url'], scene.url);
+      expect(
+        find.widgetWithText(ListTile, 'カメラ').evaluate().single.widget,
+        isA<ListTile>().having((tile) => tile.selected, 'selected', true),
+      );
     },
   );
 }

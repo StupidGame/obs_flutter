@@ -24,6 +24,11 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInMedia</key>
+		<true/>
+	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>配信と録画にカメラの映像を使います。</string>
 	<key>NSMicrophoneUsageDescription</key>

@@ -5,17 +5,31 @@ import 'package:flutter/widgets.dart' show StringCharacters;
 enum CaptureSource {
   back('背面カメラ'),
   front('前面カメラ'),
-  screen('画面キャプチャ');
+  screen('画面キャプチャ'),
+  media('メディア URL');
 
   const CaptureSource(this.label);
   final String label;
 }
 
 class Scene {
-  const Scene(this.name, this.source, this.overlay);
+  const Scene(this.name, this.source, this.overlay, {this.url});
   final String name;
   final CaptureSource source;
   final String overlay;
+  final String? url;
+
+  static String? mediaUrlError(String value) {
+    final url = Uri.tryParse(value);
+    if (url == null ||
+        !{'http', 'https'}.contains(url.scheme) ||
+        url.host.isEmpty ||
+        url.userInfo.isNotEmpty ||
+        value.contains(RegExp(r'\s'))) {
+      return 'http:// または https:// で始まる動画 URL を入力してください。';
+    }
+    return null;
+  }
 
   static Scene fromJson(Object? value) {
     if (value is! Map ||
@@ -28,13 +42,24 @@ class Scene {
     }
     final source = CaptureSource.values.asNameMap()[value['source']];
     if (source == null) throw const FormatException('不明な映像ソースです。');
-    return Scene(value['name'], source, value['overlay']);
+    final url = value['url'];
+    if (source == CaptureSource.media &&
+        (url is! String || mediaUrlError(url) != null)) {
+      throw const FormatException('メディアソースの動画 URL を確認してください。');
+    }
+    return Scene(
+      value['name'],
+      source,
+      value['overlay'],
+      url: source == CaptureSource.media ? url as String : null,
+    );
   }
 
   Map<String, Object> toJson() => {
     'name': name,
     'source': source.name,
     'overlay': overlay,
+    'url': ?url,
   };
 }
 
@@ -99,6 +124,33 @@ class PluginPack {
     'version': version,
     'scenes': scenes.map((scene) => scene.toJson()).toList(),
   };
+}
+
+enum StreamingService {
+  youtube(
+    'YouTube Live',
+    'rtmps://a.rtmps.youtube.com:443/live2',
+    'https://www.youtube.com/live_dashboard',
+  ),
+  twitch(
+    'Twitch',
+    'rtmps://ingest.global-contribute.live-video.net/app',
+    'https://dashboard.twitch.tv/',
+  ),
+  custom('カスタム RTMP', null, null);
+
+  const StreamingService(this.label, this.server, this.dashboard);
+  final String label;
+  final String? server;
+  final String? dashboard;
+
+  static StreamingService forServer(String server) {
+    if (server.isEmpty) return youtube;
+    return values.firstWhere(
+      (service) => service.server == server,
+      orElse: () => custom,
+    );
+  }
 }
 
 class OutputSettings {

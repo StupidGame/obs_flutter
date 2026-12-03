@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -43,6 +44,8 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
         val bitrate: Int,
         val overlay: String,
         val muted: Boolean,
+        val gain: Float,
+        val url: String?,
     )
 
     private val main = Handler(Looper.getMainLooper())
@@ -100,6 +103,8 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
                         call.argument<Int>("bitrate")!!,
                         call.argument<String>("overlay")!!,
                         call.argument<Boolean>("muted")!!,
+                        call.argument<Double>("gain")?.toFloat() ?: 1f,
+                        call.argument<String>("url"),
                     ),
                     result,
                 )
@@ -116,6 +121,12 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
                     val microphone = stream?.audioSource as? MicrophoneSource
                     if (muted) microphone?.mute() else microphone?.unMute()
                     capture = capture?.copy(muted = muted)
+                    result.success(null)
+                }
+                "gain" -> {
+                    val gain = (call.arguments as Double).toFloat().coerceIn(0f, 1f)
+                    (stream?.audioSource as? MicrophoneSource)?.microphoneVolume = gain
+                    capture = capture?.copy(gain = gain)
                     result.success(null)
                 }
                 "startStream" -> {
@@ -156,7 +167,7 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
         check(stream == null && pendingCapture == null)
         val permissions = buildList {
             add(Manifest.permission.RECORD_AUDIO)
-            if (config.source != "screen") add(Manifest.permission.CAMERA)
+            if (config.source == "back" || config.source == "front") add(Manifest.permission.CAMERA)
         }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         pendingCapture = config to result
         try {
@@ -261,10 +272,19 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler {
                         }
                     }
                 })
+            } else if (config.source == "media") {
+                UrlVideoSource(applicationContext, Uri.parse(requireNotNull(config.url))) {
+                    main.post {
+                        if (capture?.source == "media" && capture?.url == config.url) {
+                            closeCapture("動画 URL の映像を再生できませんでした。")
+                        }
+                    }
+                }
             } else {
                 camera(config)
             }
             val microphone = MicrophoneSource()
+            microphone.microphoneVolume = config.gain
             if (config.muted) microphone.mute()
             val engine = RtmpStream(applicationContext, checker(++generation), video, microphone)
             stream = engine

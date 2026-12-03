@@ -66,5 +66,7 @@ flutter {
 
 dependencies {
     implementation("androidx.core:core:1.16.0")
+    implementation("androidx.media3:media3-exoplayer:1.11.0")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.0")
     implementation("com.github.pedroSG94.RootEncoder:library:2.8.1")
 }

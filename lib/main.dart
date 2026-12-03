@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import 'src/desktop_studio.dart';
 import 'src/models.dart';
 import 'src/plugins_page.dart';
 
@@ -49,6 +53,8 @@ class _StudioPageState extends State<StudioPage> {
   final _packs = <PluginPack>[];
   List<Map<Object?, Object?>> _clips = [];
   late final StreamSubscription<dynamic> _events;
+  late final DesktopStudio? _desktop;
+  AppLifecycleListener? _lifecycle;
   OutputSettings _settings = const OutputSettings();
   String _streamKey = '';
   String _stream = 'idle';
@@ -60,6 +66,7 @@ class _StudioPageState extends State<StudioPage> {
   bool _capturing = false;
   bool _recording = false;
   bool _muted = false;
+  double _gain = 1;
   bool _busy = true;
   bool _ready = false;
 
@@ -69,24 +76,50 @@ class _StudioPageState extends State<StudioPage> {
   @override
   void initState() {
     super.initState();
-    _events = studioEvents.receiveBroadcastStream().listen(
-      _onEvent,
-      onError: (Object error) {
-        if (mounted) setState(() => _notice = '映像エンジンに接続できません。');
-      },
-    );
+    final desktopPlatform = {
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+    }.contains(defaultTargetPlatform);
+    _desktop = desktopPlatform && DesktopStudio.supported
+        ? DesktopStudio()
+        : null;
+    if (_desktop != null) {
+      _lifecycle = AppLifecycleListener(
+        onExitRequested: () async {
+          await _invoke<void>('deactivate');
+          return AppExitResponse.exit;
+        },
+      );
+    }
+    _events = (_desktop?.events.stream ?? studioEvents.receiveBroadcastStream())
+        .listen(
+          _onEvent,
+          onError: (Object error) {
+            if (mounted) setState(() => _notice = '映像エンジンに接続できません。');
+          },
+        );
     unawaited(_load());
   }
 
   @override
   void dispose() {
     unawaited(_events.cancel());
+    _lifecycle?.dispose();
+    if (_desktop case final desktop?) unawaited(desktop.dispose());
     super.dispose();
+  }
+
+  Future<T?> _invoke<T>(String method, [Object? arguments]) {
+    final desktop = _desktop;
+    return desktop == null
+        ? studioChannel.invokeMethod<T>(method, arguments)
+        : desktop.invoke<T>(method, arguments);
   }
 
   Future<void> _load() async {
     try {
-      final raw = await studioChannel.invokeMethod<String>('load');
+      final raw = await _invoke<String>('load');
       if (!mounted) return;
       if (raw != null) {
         final data = jsonDecode(raw);
@@ -102,6 +135,9 @@ class _StudioPageState extends State<StudioPage> {
         }
         _packs.addAll(packs);
         _settings = OutputSettings.fromJson(data['output']);
+        if (data['microphoneGain'] case final num gain) {
+          _gain = gain.clamp(0, 1).toDouble();
+        }
       }
       _ready = true;
     } on FormatException {
@@ -114,12 +150,13 @@ class _StudioPageState extends State<StudioPage> {
     }
   }
 
-  Future<void> _save() => studioChannel.invokeMethod<void>(
+  Future<void> _save() => _invoke<void>(
     'save',
     jsonEncode({
       'scenes': _scenes.map((scene) => scene.toJson()).toList(),
       'packs': _packs.map((pack) => pack.toJson()).toList(),
       'output': _settings.toJson(),
+      'microphoneGain': _gain,
     }),
   );
 
@@ -127,6 +164,8 @@ class _StudioPageState extends State<StudioPage> {
     if (!mounted || event is! Map) return;
     setState(() {
       switch (event['type']) {
+        case 'engine':
+          _notice = event['message'] as String?;
         case 'stream':
           _stream = event['state'] as String;
           if (_stream == 'idle') _bitrate = 0;
@@ -170,14 +209,15 @@ class _StudioPageState extends State<StudioPage> {
 
   Future<void> _activate() => _run(() async {
     if (_capturing) {
-      await studioChannel.invokeMethod<void>('deactivate');
+      await _invoke<void>('deactivate');
       _capturing = false;
       _texture = null;
     } else {
-      _texture = await studioChannel.invokeMethod<int>('activate', {
+      _texture = await _invoke<int>('activate', {
         ..._settings.encoder,
         ..._scene.toJson(),
         'muted': _muted,
+        'gain': _gain,
       });
       _capturing = true;
     }
@@ -185,19 +225,26 @@ class _StudioPageState extends State<StudioPage> {
 
   Future<bool> _applyScene(Scene next) async {
     if (!_capturing) return true;
-    final changesScreen =
-        (next.source == CaptureSource.screen) !=
-        (_scene.source == CaptureSource.screen);
-    if (changesScreen) {
+    final mediaChanged =
+        (next.source == CaptureSource.media ||
+            _scene.source == CaptureSource.media) &&
+        (next.source != _scene.source || next.url != _scene.url);
+    final changesCapture =
+        mediaChanged ||
+        (_desktop != null
+            ? next.source != _scene.source
+            : (next.source == CaptureSource.screen) !=
+                  (_scene.source == CaptureSource.screen));
+    if (changesCapture) {
       if (_outputActive) {
-        _notice = '画面とカメラを切り替えるには、配信と録画を停止してください。';
+        _notice = 'この映像ソースに切り替えるには、配信と録画を停止してください。';
         return false;
       }
-      await studioChannel.invokeMethod<void>('deactivate');
+      await _invoke<void>('deactivate');
       _capturing = false;
       _texture = null;
     } else {
-      await studioChannel.invokeMethod<void>('scene', next.toJson());
+      await _invoke<void>('scene', next.toJson());
     }
     return true;
   }
@@ -225,6 +272,14 @@ class _StudioPageState extends State<StudioPage> {
     });
   }
 
+  void _moveScene(int from, int to) => _run(() async {
+    if (from == to) return;
+    final selected = _scene;
+    _scenes.insert(to, _scenes.removeAt(from));
+    _selected = _scenes.indexOf(selected);
+    await _save();
+  });
+
   void _deleteScene(int index) => _run(() async {
     if (_scenes.length <= 1) return;
     if (_selected == index) {
@@ -238,13 +293,14 @@ class _StudioPageState extends State<StudioPage> {
     await _save();
   });
 
-  Future<void> _editOutput() async {
+  Future<void> _editOutput({bool startStreaming = false}) async {
     final value = await showDialog<(OutputSettings, String)>(
       context: context,
       builder: (_) => _OutputDialog(
         settings: _settings,
         keyValue: _streamKey,
         captureActive: _capturing,
+        startStreaming: startStreaming,
       ),
     );
     if (value == null || !mounted) return;
@@ -253,21 +309,31 @@ class _StudioPageState extends State<StudioPage> {
       _streamKey = value.$2;
       await _save();
     });
+    if (startStreaming &&
+        mounted &&
+        _streamKey.isNotEmpty &&
+        _settings.server.isNotEmpty) {
+      await _streamAction();
+    }
   }
 
   Future<void> _streamAction() async {
     if (_stream == 'idle' && (_settings.server.isEmpty || _streamKey.isEmpty)) {
-      await _editOutput();
+      await _editOutput(startStreaming: true);
       return;
+    }
+    if (_stream == 'idle' && !_capturing) {
+      await _activate();
+      if (!mounted || !_capturing) return;
     }
     await _run(() async {
       if (_stream == 'stopping') return;
       if (_stream != 'idle') {
-        await studioChannel.invokeMethod<void>('stopStream');
+        await _invoke<void>('stopStream');
       } else {
         setState(() => _stream = 'connecting');
         try {
-          await studioChannel.invokeMethod<void>('startStream', {
+          await _invoke<void>('startStream', {
             'server': _settings.server,
             'key': _streamKey,
           });
@@ -281,9 +347,12 @@ class _StudioPageState extends State<StudioPage> {
 
   Future<void> _loadClips() async {
     try {
-      final clips = await studioChannel.invokeListMethod<Map<Object?, Object?>>(
-        'recordings',
-      );
+      final desktop = _desktop;
+      final clips = desktop == null
+          ? await studioChannel.invokeListMethod<Map<Object?, Object?>>(
+              'recordings',
+            )
+          : await desktop.invoke<List<Map<Object?, Object?>>>('recordings');
       if (mounted) setState(() => _clips = clips ?? []);
     } on PlatformException {
       if (mounted) setState(() => _notice = '録画一覧を取得できませんでした。');
@@ -307,7 +376,7 @@ class _StudioPageState extends State<StudioPage> {
   Future<void> _importPlugin() async {
     PluginPack? parsed;
     await _run(() async {
-      final data = await studioChannel.invokeMethod<Uint8List>('pickPlugin');
+      final data = await _invoke<Uint8List>('pickPlugin');
       if (data != null) parsed = PluginPack.parse(utf8.decode(data));
     });
     if (parsed case final pack?) await _install(pack);
@@ -344,7 +413,9 @@ class _StudioPageState extends State<StudioPage> {
         actions: [
           IconButton(
             tooltip: '出力設定',
-            onPressed: enabled && _stream == 'idle' ? _editOutput : null,
+            onPressed: enabled && _stream == 'idle'
+                ? () => _editOutput()
+                : null,
             icon: const Icon(Icons.tune),
           ),
         ],
@@ -444,9 +515,7 @@ class _StudioPageState extends State<StudioPage> {
                 child: _capturing && _scene.source != CaptureSource.screen
                     ? AspectRatio(
                         aspectRatio: _settings.portrait ? 9 / 16 : 16 / 9,
-                        child: Platform.isAndroid
-                            ? Texture(textureId: _texture!)
-                            : const UiKitView(viewType: 'obs_flutter/preview'),
+                        child: _desktopPreview(),
                       )
                     : Column(
                         mainAxisSize: MainAxisSize.min,
@@ -486,7 +555,7 @@ class _StudioPageState extends State<StudioPage> {
               onPressed: enabled
                   ? () => _run(() async {
                       if (_capturing) {
-                        await studioChannel.invokeMethod<void>('mute', !_muted);
+                        await _invoke<void>('mute', !_muted);
                       }
                       _muted = !_muted;
                     })
@@ -501,7 +570,9 @@ class _StudioPageState extends State<StudioPage> {
           children: [
             Expanded(
               child: FilledButton.icon(
-                onPressed: enabled && _capturing ? _streamAction : null,
+                onPressed: enabled && _stream != 'stopping'
+                    ? _streamAction
+                    : null,
                 icon: Icon(_stream != 'idle' ? Icons.stop : Icons.sensors),
                 label: Text(_stream == 'idle' ? '配信開始' : '配信停止'),
               ),
@@ -511,13 +582,37 @@ class _StudioPageState extends State<StudioPage> {
               child: FilledButton.tonalIcon(
                 onPressed: enabled && _capturing
                     ? () => _run(() async {
-                        await studioChannel.invokeMethod<void>(
+                        await _invoke<void>(
                           _recording ? 'stopRecord' : 'startRecord',
                         );
                       })
                     : null,
                 icon: Icon(_recording ? Icons.stop : Icons.fiber_manual_record),
                 label: Text(_recording ? '録画停止' : '録画開始'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            const Icon(Icons.volume_down_outlined, size: 19),
+            const SizedBox(width: 8),
+            const Text('マイク音量'),
+            Expanded(
+              child: Slider(
+                value: _gain,
+                divisions: 20,
+                label: '${(_gain * 100).round()}%',
+                onChanged: enabled
+                    ? (gain) => setState(() => _gain = gain)
+                    : null,
+                onChangeEnd: enabled
+                    ? (gain) => _run(() async {
+                        if (_capturing) await _invoke<void>('gain', gain);
+                        await _save();
+                      })
+                    : null,
               ),
             ),
           ],
@@ -543,42 +638,85 @@ class _StudioPageState extends State<StudioPage> {
             ),
           ],
         ),
-        for (final (index, scene) in _scenes.indexed)
-          Card(
-            margin: const EdgeInsets.only(bottom: 8),
-            color: index == _selected ? const Color(0xff273d36) : studioPanel,
-            child: ListTile(
-              selected: index == _selected,
-              leading: Icon(
-                scene.source == CaptureSource.screen
-                    ? Icons.screen_share_outlined
-                    : Icons.videocam_outlined,
+        ReorderableListView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          buildDefaultDragHandles: false,
+          itemCount: _scenes.length,
+          onReorderItem: (from, to) {
+            if (enabled) _moveScene(from, to);
+          },
+          itemBuilder: (context, index) {
+            final scene = _scenes[index];
+            return Card(
+              key: ObjectKey(scene),
+              margin: const EdgeInsets.only(bottom: 8),
+              color: index == _selected ? const Color(0xff273d36) : studioPanel,
+              child: ListTile(
+                selected: index == _selected,
+                leading: Icon(switch (scene.source) {
+                  CaptureSource.screen => Icons.screen_share_outlined,
+                  CaptureSource.media => Icons.link,
+                  _ => Icons.videocam_outlined,
+                }),
+                title: Text(scene.name),
+                subtitle: Text(
+                  scene.overlay.isEmpty
+                      ? scene.source.label
+                      : '${scene.source.label} · ${scene.overlay}',
+                ),
+                onTap: enabled ? () => _selectScene(index) : null,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ReorderableDragStartListener(
+                      index: index,
+                      enabled: enabled && _scenes.length > 1,
+                      child: const Padding(
+                        padding: EdgeInsets.fromLTRB(8, 12, 8, 12),
+                        child: Icon(
+                          Icons.drag_handle,
+                          semanticLabel: 'ドラッグで並べ替え',
+                        ),
+                      ),
+                    ),
+                    PopupMenuButton<String>(
+                      enabled: enabled,
+                      tooltip: 'シーンの操作',
+                      onSelected: (action) {
+                        switch (action) {
+                          case 'edit':
+                            _editScene(index);
+                          case 'up':
+                            _moveScene(index, index - 1);
+                          case 'down':
+                            _moveScene(index, index + 1);
+                          case 'delete':
+                            _deleteScene(index);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(value: 'edit', child: Text('編集')),
+                        if (index > 0)
+                          const PopupMenuItem(value: 'up', child: Text('上に移動')),
+                        if (index < _scenes.length - 1)
+                          const PopupMenuItem(
+                            value: 'down',
+                            child: Text('下に移動'),
+                          ),
+                        if (_scenes.length > 1)
+                          const PopupMenuItem(
+                            value: 'delete',
+                            child: Text('削除'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-              title: Text(scene.name),
-              subtitle: Text(
-                scene.overlay.isEmpty
-                    ? scene.source.label
-                    : '${scene.source.label} · ${scene.overlay}',
-              ),
-              onTap: enabled ? () => _selectScene(index) : null,
-              trailing: PopupMenuButton<String>(
-                enabled: enabled,
-                tooltip: 'シーンの操作',
-                onSelected: (action) {
-                  if (action == 'edit') {
-                    _editScene(index);
-                  } else {
-                    _deleteScene(index);
-                  }
-                },
-                itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'edit', child: Text('編集')),
-                  if (_scenes.length > 1)
-                    const PopupMenuItem(value: 'delete', child: Text('削除')),
-                ],
-              ),
-            ),
-          ),
+            );
+          },
+        ),
       ],
     );
 
@@ -605,6 +743,26 @@ class _StudioPageState extends State<StudioPage> {
     );
   }
 
+  Widget _desktopPreview() {
+    final desktop = _desktop;
+    if (desktop == null) {
+      return Platform.isAndroid
+          ? Texture(textureId: _texture!)
+          : const UiKitView(viewType: 'obs_flutter/preview');
+    }
+    return StreamBuilder<Uint8List>(
+      stream: desktop.frames.stream,
+      initialData: desktop.latestFrame,
+      builder: (context, snapshot) => snapshot.hasData
+          ? Image.memory(
+              snapshot.data!,
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+            )
+          : const Center(child: CircularProgressIndicator()),
+    );
+  }
+
   Widget _recordings(bool enabled) {
     if (_clips.isEmpty) return const Center(child: Text('保存済みの録画はありません。'));
     return ListView(
@@ -622,12 +780,7 @@ class _StudioPageState extends State<StudioPage> {
                 tooltip: '録画を共有',
                 icon: const Icon(Icons.ios_share),
                 onPressed: enabled
-                    ? () => _run(
-                        () => studioChannel.invokeMethod<void>(
-                          'share',
-                          clip['name'],
-                        ),
-                      )
+                    ? () => _run(() => _invoke<void>('share', clip['name']))
                     : null,
               ),
             ),
@@ -667,12 +820,14 @@ class _SceneDialogState extends State<_SceneDialog> {
   final _form = GlobalKey<FormState>();
   late final _name = TextEditingController(text: widget.initial?.name);
   late final _overlay = TextEditingController(text: widget.initial?.overlay);
+  late final _url = TextEditingController(text: widget.initial?.url);
   late var _source = widget.initial?.source ?? CaptureSource.back;
 
   @override
   void dispose() {
     _name.dispose();
     _overlay.dispose();
+    _url.dispose();
     super.dispose();
   }
 
@@ -700,6 +855,16 @@ class _SceneDialogState extends State<_SceneDialog> {
             ],
             onChanged: (source) => setState(() => _source = source!),
           ),
+          if (_source == CaptureSource.media) ...[
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _url,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              decoration: const InputDecoration(labelText: '動画 URL'),
+              validator: (value) => Scene.mediaUrlError(value!.trim()),
+            ),
+          ],
           const SizedBox(height: 12),
           TextFormField(
             controller: _overlay,
@@ -719,7 +884,12 @@ class _SceneDialogState extends State<_SceneDialog> {
           if (_form.currentState!.validate()) {
             Navigator.pop(
               context,
-              Scene(_name.text.trim(), _source, _overlay.text.trim()),
+              Scene(
+                _name.text.trim(),
+                _source,
+                _overlay.text.trim(),
+                url: _source == CaptureSource.media ? _url.text.trim() : null,
+              ),
             );
           }
         },
@@ -734,10 +904,12 @@ class _OutputDialog extends StatefulWidget {
     required this.settings,
     required this.keyValue,
     required this.captureActive,
+    required this.startStreaming,
   });
   final OutputSettings settings;
   final String keyValue;
   final bool captureActive;
+  final bool startStreaming;
 
   @override
   State<_OutputDialog> createState() => _OutputDialogState();
@@ -745,7 +917,12 @@ class _OutputDialog extends StatefulWidget {
 
 class _OutputDialogState extends State<_OutputDialog> {
   final _form = GlobalKey<FormState>();
-  late final _server = TextEditingController(text: widget.settings.server);
+  late var _service = StreamingService.forServer(widget.settings.server);
+  late final _server = TextEditingController(
+    text: widget.settings.server.isEmpty
+        ? _service.server
+        : widget.settings.server,
+  );
   late final _key = TextEditingController(text: widget.keyValue);
   late final _bitrate = TextEditingController(
     text: '${widget.settings.bitrate}',
@@ -763,7 +940,7 @@ class _OutputDialogState extends State<_OutputDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('出力設定'),
+    title: Text(widget.startStreaming ? '配信先を設定' : '出力設定'),
     scrollable: true,
     content: Form(
       key: _form,
@@ -802,28 +979,84 @@ class _OutputDialogState extends State<_OutputDialog> {
             },
           ),
           const SizedBox(height: 12),
-          TextFormField(
-            controller: _server,
-            autocorrect: false,
-            keyboardType: TextInputType.url,
-            decoration: const InputDecoration(
-              labelText: 'RTMP / RTMPS サーバー',
-              hintText: 'rtmps://example.com/live',
-            ),
-            validator: (value) => value!.trim().isEmpty
-                ? null
-                : OutputSettings.serverError(value.trim()),
+          DropdownButtonFormField<StreamingService>(
+            initialValue: _service,
+            decoration: const InputDecoration(labelText: '配信先'),
+            items: [
+              for (final service in StreamingService.values)
+                DropdownMenuItem(value: service, child: Text(service.label)),
+            ],
+            onChanged: (service) {
+              if (service == null || service == _service) return;
+              setState(() {
+                _service = service;
+                _server.text = service.server ?? '';
+                _key.clear();
+              });
+            },
           ),
+          const SizedBox(height: 10),
+          if (_service == StreamingService.custom)
+            TextFormField(
+              controller: _server,
+              autocorrect: false,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                labelText: 'RTMP / RTMPS サーバー',
+                hintText: 'rtmps://example.com/live',
+              ),
+              validator: (value) =>
+                  value!.trim().isEmpty && !widget.startStreaming
+                  ? null
+                  : OutputSettings.serverError(value.trim()),
+            )
+          else if (_service.dashboard case final dashboard?)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () async {
+                  try {
+                    if (await launchUrl(
+                      Uri.parse(dashboard),
+                      mode: LaunchMode.externalApplication,
+                    )) {
+                      return;
+                    }
+                  } catch (_) {
+                    // The system may not have a browser configured.
+                  }
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('ダッシュボードを開けませんでした。')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.open_in_new),
+                label: const Text('配信ダッシュボードを開く'),
+              ),
+            ),
           const SizedBox(height: 12),
           TextFormField(
             controller: _key,
             obscureText: true,
             autocorrect: false,
             enableSuggestions: false,
-            decoration: const InputDecoration(labelText: 'ストリームキー'),
+            decoration: InputDecoration(
+              labelText: 'ストリームキー',
+              suffixIcon: IconButton(
+                tooltip: 'クリップボードから貼り付け',
+                icon: const Icon(Icons.content_paste),
+                onPressed: () async {
+                  final key = await Clipboard.getData(Clipboard.kTextPlain);
+                  if (mounted && key?.text != null) {
+                    _key.text = key!.text!.trim();
+                  }
+                },
+              ),
+            ),
             validator: (value) {
               final key = value!.trim();
-              if (_server.text.trim().isNotEmpty && key.isEmpty) {
+              if (widget.startStreaming && key.isEmpty) {
                 return 'ストリームキーを入力してください。';
               }
               if (key.contains(RegExp(r'\s')) ||
@@ -856,7 +1089,7 @@ class _OutputDialogState extends State<_OutputDialog> {
             ));
           }
         },
-        child: const Text('保存'),
+        child: Text(widget.startStreaming ? '保存して配信' : '保存'),
       ),
     ],
   );
