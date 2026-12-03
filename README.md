@@ -4,7 +4,9 @@ Android、iOS、Windows、Linux、macOS で、カメラや画面を使って配�
 
 ## インストール
 
-- **Android 8.0 以降**では、[Actions の Build OBS Flutter](https://github.com/StupidGame/obs_flutter/actions?query=workflow%3A%22Build+OBS+Flutter%22) で成功した実行を開き、`OBS-Flutter-Android` をダウンロードします。ZIP を展開して `OBS-Flutter.apk` をタップします。必要に応じて、ファイルを開いたアプリに「不明なアプリのインストール」を許可します。
+GitHub にログインし、最新の成功した実行の **Summary → ダウンロード** を開くと、全プラットフォームのリンクが表示されます。[Build OBS Flutter](https://github.com/StupidGame/obs_flutter/actions/workflows/build-obs-flutter.yml)
+
+- **Android 8.0 以降**では、ダウンロードした ZIP を展開して `OBS-Flutter.apk` をタップします。必要に応じて、ファイルを開いたアプリに「不明なアプリのインストール」を許可します。
 - **iOS 15 以降の実機**では、Mac で `flutter pub get` と `flutter build ios --config-only --no-codesign` を実行します。`ios/Runner.xcworkspace` を開き、Runner の **Signing & Capabilities** で自分の Team を選び、接続した iPhone を選んで実行します。組織内の配布には、署名済みビルドを TestFlight や登録デバイス向けに配布できます。[Apple の実機配布手順](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
 - **iOS Simulator** では、Actions の `OBS-Flutter-iOS` から `OBS-Flutter-simulator.app.zip` を展開し、起動中の Simulator に `Runner.app` をドラッグします。カメラ・マイク・配信の確認には実機が必要です。同じ成果物の `OBS-Flutter-unsigned.ipa` を実機に入れるには Apple の署名とプロビジョニングが必要です。
 - **Windows** では `OBS-Flutter-Windows` を展開し、同じフォルダにある DLL とデータを残して `obs_flutter.exe` を実行します。FFmpeg は `winget install Gyan.FFmpeg` で導入できます。
@@ -62,8 +64,6 @@ flutter run
 ```
 
 「Build OBS Flutter」は Flutter 3.47.9 を使用し、検証後に Android、iOS、Windows、Linux、macOS を並行ビルドします。成果物は Actions から取得できます。
-
-Keynako のワークフローは、Keynako 専用のソース構成、スクリプト、署名設定を前提とします。原文は参照用に保存しています。[コピーしたワークフロー](.github/reference/keynako/build-app-files.yml) · [Keynako の原文](https://github.com/StupidGame/Keynako/blob/main/.github/workflows/build-app-files.yml)
 
 Android の継続配布には同じ署名鍵を使います。`signing/android-release.p12.enc` は AES-256 で暗号化した配布用キーストアです。復号パスフレーズをリポジトリの Actions Secret `OBS_ANDROID_SIGNING_PASSPHRASE` に登録すると、この鍵で署名します。既存の配布鍵を利用する場合は、Secrets に `OBS_ANDROID_KEYSTORE_BASE64`、`OBS_ANDROID_STORE_PASSWORD`、`OBS_ANDROID_KEY_ALIAS`、`OBS_ANDROID_KEY_PASSWORD` を設定すると、プッシュと手動実行でその鍵を使います。Secrets が未設定の場合と PR のビルドには、ランナーで生成される開発用の鍵を使います。この鍵で署名したビルド間では、端末上での上書き更新ができないことがあります。
 
