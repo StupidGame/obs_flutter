@@ -135,6 +135,9 @@ void main() {
       expect(published?['server'], StreamingService.twitch.server);
       expect(published?['key'], 'example-test-key');
       expect(saved, isNot(contains('example-test-key')));
+      await tester.tap(find.byTooltip('配信情報'));
+      await tester.pumpAndSettle();
+      expect(find.text('Twitch クライアント ID'), findsOneWidget);
     },
   );
 

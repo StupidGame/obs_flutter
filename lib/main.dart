@@ -11,6 +11,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'src/desktop_studio.dart';
 import 'src/models.dart';
 import 'src/plugins_page.dart';
+import 'src/stream_info_page.dart';
+import 'src/stream_metadata.dart';
 
 const studioChannel = MethodChannel('obs_flutter/studio');
 const studioEvents = EventChannel('obs_flutter/events');
@@ -51,6 +53,7 @@ class StudioPage extends StatefulWidget {
 class _StudioPageState extends State<StudioPage> {
   final _scenes = [const Scene('カメラ', CaptureSource.back, '')];
   final _packs = <PluginPack>[];
+  final _metadata = StreamMetadataApi();
   List<Map<Object?, Object?>> _clips = [];
   late final StreamSubscription<dynamic> _events;
   late final DesktopStudio? _desktop;
@@ -105,6 +108,7 @@ class _StudioPageState extends State<StudioPage> {
   @override
   void dispose() {
     unawaited(_events.cancel());
+    _metadata.close();
     _lifecycle?.dispose();
     if (_desktop case final desktop?) unawaited(desktop.dispose());
     super.dispose();
@@ -293,6 +297,14 @@ class _StudioPageState extends State<StudioPage> {
     await _save();
   });
 
+  void _editStreamInfo(StreamingService service) {
+    Navigator.of(context, rootNavigator: true).push<void>(
+      MaterialPageRoute(
+        builder: (_) => StreamInfoPage(initialService: service, api: _metadata),
+      ),
+    );
+  }
+
   Future<void> _editOutput({bool startStreaming = false}) async {
     final value = await showDialog<(OutputSettings, String)>(
       context: context,
@@ -301,6 +313,7 @@ class _StudioPageState extends State<StudioPage> {
         keyValue: _streamKey,
         captureActive: _capturing,
         startStreaming: startStreaming,
+        editStreamInfo: _editStreamInfo,
       ),
     );
     if (value == null || !mounted) return;
@@ -411,6 +424,12 @@ class _StudioPageState extends State<StudioPage> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: '配信情報',
+            onPressed: () =>
+                _editStreamInfo(StreamingService.forServer(_settings.server)),
+            icon: const Icon(Icons.edit_note),
+          ),
           IconButton(
             tooltip: '出力設定',
             onPressed: enabled && _stream == 'idle'
@@ -905,11 +924,13 @@ class _OutputDialog extends StatefulWidget {
     required this.keyValue,
     required this.captureActive,
     required this.startStreaming,
+    required this.editStreamInfo,
   });
   final OutputSettings settings;
   final String keyValue;
   final bool captureActive;
   final bool startStreaming;
+  final ValueChanged<StreamingService> editStreamInfo;
 
   @override
   State<_OutputDialog> createState() => _OutputDialogState();
@@ -1033,6 +1054,15 @@ class _OutputDialogState extends State<_OutputDialog> {
                 },
                 icon: const Icon(Icons.open_in_new),
                 label: const Text('配信ダッシュボードを開く'),
+              ),
+            ),
+          if (_service != StreamingService.custom)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => widget.editStreamInfo(_service),
+                icon: const Icon(Icons.edit_note),
+                label: const Text('配信情報を編集'),
               ),
             ),
           const SizedBox(height: 12),

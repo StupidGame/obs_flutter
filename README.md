@@ -23,6 +23,13 @@ Android、iOS、Windows、Linux、macOS で、カメラや画面を使って配�
 
 映像は H.264、マイク音声は AAC です。720p または 1080p、30 fps、縦横の向きと映像ビットレートを設定できます。画面キャプチャは Android では OS の画面共有で選べる範囲、iOS ではアプリ内、デスクトップでは Windows のデスクトップ、Linux の X11 画面、macOS の最初のディスプレイを対象とします。マイク音声を扱います。モバイルのカメラ利用中は、アプリを離れるとキャプチャが終了します。カメラと画面を切り替えるときは、配信・録画を停止してから切り替え先のキャプチャを開始します。OBS のシーンコレクション、デスクトップのキャプチャ機能、複数映像ソースの合成には未対応です。
 
+## 配信情報の編集
+
+スタジオ右上の **配信情報**、または **出力設定 → 配信情報を編集** を開きます。アカウントを配信前に接続しておくと、配信中も同じ画面から更新できます。OAuth トークンはアプリの起動中だけ保持します。
+
+- **YouTube Live** では、書き込み権限 `https://www.googleapis.com/auth/youtube.force-ssl` を付けたユーザーアクセストークンで接続します。OAuth 2.0 Playground を使う場合はスコープを入力して認可し、コードを交換して **Access token** をコピーします。アプリで配信中または予約済みの枠を選び、タイトル・説明文・カテゴリを編集できます。カテゴリは端末の地域と言語に合わせた一覧から選び、**YouTube の配信情報を保存** を押します。[YouTube の OAuth 認証](https://developers.google.com/youtube/data/live/authentication) · [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/)
+- **Twitch** では、開発者コンソールでクライアント種別を Public にしたアプリを登録し、そのクライアント ID で認証コードを取得します。ブラウザで認証した後、アプリで **認証を確認** を選びます。既存のユーザーアクセストークンでも接続できます。接続後は配信タイトルを編集でき、カテゴリは名前で検索して選べます。**Twitch の配信情報を保存** には `channel:manage:broadcast` 権限が必要です。[Twitch の認証](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow) · [配信情報の API](https://dev.twitch.tv/docs/api/reference/channels/#modify-channel-information)
+
 ## プラグイン
 
 ### スマホでインストール
