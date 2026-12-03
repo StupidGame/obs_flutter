@@ -4,11 +4,13 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
+import 'stream_chat.dart';
 
 class StreamMetadataException implements Exception {
-  const StreamMetadataException(this.message, {this.status});
+  const StreamMetadataException(this.message, {this.status, this.reason});
   final String message;
   final int? status;
+  final String? reason;
 }
 
 typedef StreamCategory = ({String id, String name});
@@ -21,6 +23,7 @@ class YouTubeBroadcast {
     required this.channel,
     required this.status,
     this.categoryId,
+    this.liveChatId,
     this.startTime,
   });
 
@@ -30,6 +33,7 @@ class YouTubeBroadcast {
   final String channel;
   final String status;
   final String? categoryId;
+  final String? liveChatId;
   final DateTime? startTime;
 }
 
@@ -74,11 +78,14 @@ typedef _TwitchAccount = ({
 });
 
 class StreamMetadataApi {
-  StreamMetadataApi({http.Client? client}) : _client = client ?? http.Client();
+  StreamMetadataApi({http.Client? client, this._openTwitchSocket})
+    : _client = client ?? http.Client();
 
   static const youtubeScope =
       'https://www.googleapis.com/auth/youtube.force-ssl';
   static const _twitchBroadcastScope = 'channel:manage:broadcast';
+  static const _twitchChatScope = 'user:read:chat';
+  static const _twitchDeviceScopes = '$_twitchBroadcastScope $_twitchChatScope';
   static const _deviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
   static const _timeout = Duration(seconds: 15);
   static const _youtubeHost = 'www.googleapis.com';
@@ -86,10 +93,14 @@ class StreamMetadataApi {
   static const _twitchIdentity = 'id.twitch.tv';
 
   final http.Client _client;
+  final TwitchSocketOpener? _openTwitchSocket;
+  final _connectionChanges = StreamController<StreamingService>.broadcast();
   String? _youtubeToken;
   _TwitchAccount? _twitch;
   Timer? _twitchValidation;
   bool _closed = false;
+
+  Stream<StreamingService> get connectionChanges => _connectionChanges.stream;
 
   bool connected(StreamingService service) => switch (service) {
     StreamingService.youtube => _youtubeToken != null,
@@ -98,6 +109,7 @@ class StreamMetadataApi {
   };
 
   void disconnect(StreamingService service) {
+    final wasConnected = connected(service);
     switch (service) {
       case StreamingService.youtube:
         _youtubeToken = null;
@@ -108,6 +120,7 @@ class StreamMetadataApi {
       case StreamingService.custom:
         break;
     }
+    if (wasConnected && !_closed) _connectionChanges.add(service);
   }
 
   void close() {
@@ -115,30 +128,43 @@ class StreamMetadataApi {
     disconnect(StreamingService.youtube);
     disconnect(StreamingService.twitch);
     _client.close();
+    unawaited(_connectionChanges.close());
   }
 
   Future<YouTubeBroadcastPage> connectYouTube(String token) async {
     final credential = _accessToken(token);
     final page = await _youtubeBroadcasts(credential);
-    if (!_closed) _youtubeToken = credential;
+    if (!_closed) {
+      _youtubeToken = credential;
+      _connectionChanges.add(StreamingService.youtube);
+    }
     return page;
   }
 
   Future<YouTubeBroadcastPage> youtubeBroadcasts({String? page}) =>
       _withYouTube((token) => _youtubeBroadcasts(token, page: page));
 
+  Future<List<YouTubeBroadcast>> youtubeLiveChats() =>
+      _withYouTube((token) async {
+        final page = await _youtubeBroadcasts(token, onlyLive: true);
+        return page.broadcasts
+            .where((broadcast) => broadcast.liveChatId != null)
+            .toList();
+      });
+
   Future<YouTubeBroadcastPage> _youtubeBroadcasts(
     String token, {
     String? page,
+    bool onlyLive = false,
   }) async {
     final data = await _request(
       'GET',
       Uri.https(_youtubeHost, '/youtube/v3/liveBroadcasts', {
         'part': 'id,snippet,status',
-        'mine': 'true',
+        if (onlyLive) 'broadcastStatus': 'active' else 'mine': 'true',
         'broadcastType': 'all',
         'maxResults': '50',
-        'fields': 'nextPageToken,items(id,snippet(title,description,channelId,categoryId,scheduledStartTime),status(lifeCycleStatus))',
+        'fields': 'nextPageToken,items(id,snippet(title,description,channelId,categoryId,liveChatId,scheduledStartTime),status(lifeCycleStatus))',
         'pageToken': ?page,
       }),
       token: token,
@@ -166,6 +192,7 @@ class StreamMetadataApi {
           channel: snippet['channelId'] as String? ?? '',
           status: lifecycle,
           categoryId: snippet['categoryId'] as String?,
+          liveChatId: snippet['liveChatId'] as String?,
           startTime: DateTime.tryParse(
             snippet['scheduledStartTime'] as String? ?? '',
           ),
@@ -174,6 +201,38 @@ class StreamMetadataApi {
     }
     return (broadcasts: broadcasts, nextPage: data['nextPageToken'] as String?);
   }
+
+  Future<YouTubeChatPage> youtubeChatMessages(String chatId, {String? page}) =>
+      _withYouTube((token) async {
+        final data = await _request(
+          'GET',
+          Uri.https(_youtubeHost, '/youtube/v3/liveChat/messages', {
+            'part': 'id,snippet,authorDetails',
+            'liveChatId': chatId,
+            'maxResults': '200',
+            'fields':
+                'nextPageToken,pollingIntervalMillis,offlineAt,'
+                'items(id,authorDetails(channelId,displayName),'
+                'snippet(type,hasDisplayContent,displayMessage,'
+                'messageDeletedDetails(deletedMessageId),'
+                'userBannedDetails(bannedUserDetails(channelId))))',
+            'pageToken': ?page,
+          }),
+          token: token,
+        );
+        final interval = data['pollingIntervalMillis'];
+        return (
+          events: [
+            for (final item in _entries(data, 'items'))
+              ?parseYouTubeChatEvent(item),
+          ],
+          nextPage: data['nextPageToken'] as String?,
+          interval: Duration(
+            milliseconds: interval is int && interval > 5000 ? interval : 5000,
+          ),
+          offline: data['offlineAt'] is String,
+        );
+      });
 
   Future<List<StreamCategory>> youtubeCategories({
     required String regionCode,
@@ -304,7 +363,7 @@ class StreamMetadataApi {
     final data = await _request(
       'POST',
       Uri.https(_twitchIdentity, '/oauth2/device'),
-      form: {'client_id': id, 'scopes': _twitchBroadcastScope},
+      form: {'client_id': id, 'scopes': _twitchDeviceScopes},
     );
     final code = data['device_code'];
     final userCode = data['user_code'];
@@ -348,7 +407,7 @@ class StreamMetadataApi {
       Uri.https(_twitchIdentity, '/oauth2/token'),
       form: {
         'client_id': device._clientId,
-        'scopes': _twitchBroadcastScope,
+        'scopes': _twitchDeviceScopes,
         'device_code': device._deviceCode,
         'grant_type': _deviceGrant,
       },
@@ -367,8 +426,9 @@ class StreamMetadataApi {
     final account = await _validateTwitch(_accessToken(token));
     final channel = await _twitchChannel(account);
     if (!_closed) {
-      disconnect(StreamingService.twitch);
+      _twitchValidation?.cancel();
       _twitch = account;
+      _connectionChanges.add(StreamingService.twitch);
       _twitchValidation = Timer.periodic(const Duration(hours: 1), (_) async {
         try {
           await _validateTwitch(account.token);
@@ -406,6 +466,43 @@ class StreamMetadataApi {
   }
 
   Future<TwitchChannel> twitchChannel() => _withTwitch(_twitchChannel);
+
+  Stream<ChatEvent> twitchChat() {
+    final account = _twitch;
+    if (account == null || !account.scopes.contains(_twitchChatScope)) {
+      return Stream.error(
+        const StreamMetadataException(
+          'Twitch をコメント閲覧権限付きで接続し直してください。',
+          reason: 'chatScopeRequired',
+        ),
+      );
+    }
+    return TwitchChatConnection(
+      openSocket: _openTwitchSocket,
+      subscribe: (session) => _withTwitch((current) async {
+        if (!identical(current, account)) {
+          throw const StreamMetadataException('Twitch の接続が切り替わりました。');
+        }
+        await Future.wait([
+          for (final type in twitchChatEventTypes)
+            _twitchRequest(
+              account,
+              'POST',
+              Uri.https(_twitchApi, '/helix/eventsub/subscriptions'),
+              json: {
+                'type': type,
+                'version': '1',
+                'condition': {
+                  'broadcaster_user_id': account.id,
+                  'user_id': account.id,
+                },
+                'transport': {'method': 'websocket', 'session_id': session},
+              },
+            ),
+        ]);
+      }),
+    ).stream;
+  }
 
   Future<TwitchChannel> _twitchChannel(_TwitchAccount account) async {
     final data = await _twitchRequest(
@@ -561,14 +658,31 @@ class StreamMetadataApi {
       final code = data['error'] ?? data['message'];
       if (code == 'authorization_pending' || code == 'slow_down') return data;
     }
-    throw StreamMetadataException(switch (status) {
-      400 => '配信サービスが入力内容を受け付けませんでした。',
-      401 => '認証が切れました。最新のアクセストークンで接続し直してください。',
-      403 => 'アクセス権限を確認してください。YouTube の場合はライブ配信の有効化も確認してください。',
-      404 => '配信枠またはチャンネルが見つかりませんでした。',
-      429 => 'リクエストが多すぎます。少し待ってから再試行してください。',
-      _ => '配信サービスとの通信に失敗しました（HTTP $status）。',
-    }, status: status);
+    throw StreamMetadataException(
+      switch (status) {
+        400 => '配信サービスが入力内容を受け付けませんでした。',
+        401 => '認証が切れました。最新のアクセストークンで接続し直してください。',
+        403 => 'アクセス権限を確認してください。YouTube の場合はライブ配信の有効化も確認してください。',
+        404 => '配信枠またはチャンネルが見つかりませんでした。',
+        429 => 'リクエストが多すぎます。少し待ってから再試行してください。',
+        _ => '配信サービスとの通信に失敗しました（HTTP $status）。',
+      },
+      status: status,
+      reason: uri.host == _youtubeHost ? _youtubeErrorReason(response) : null,
+    );
+  }
+
+  static String? _youtubeErrorReason(http.Response response) {
+    try {
+      final error = _decode(response)['error'];
+      if (error is Map<String, dynamic>) {
+        final reason = _entries(error, 'errors').firstOrNull?['reason'];
+        if (reason is String) return reason;
+      }
+    } on StreamMetadataException {
+      return null;
+    }
+    return null;
   }
 
   Future<http.Response> _send(http.Request request) async {

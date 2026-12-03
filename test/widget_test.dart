@@ -135,7 +135,15 @@ void main() {
       expect(published?['server'], StreamingService.twitch.server);
       expect(published?['key'], 'example-test-key');
       expect(saved, isNot(contains('example-test-key')));
-      await tester.tap(find.byTooltip('配信情報'));
+      final showChat = find.byIcon(Icons.chat_bubble_outline);
+      await tester.ensureVisible(showChat);
+      await tester.pumpAndSettle();
+      await tester.tap(showChat);
+      await tester.pumpAndSettle();
+      expect(find.text('Twitch のコメント'), findsOneWidget);
+      final connect = find.text('アカウントに接続');
+      await tester.ensureVisible(connect);
+      await tester.tap(connect);
       await tester.pumpAndSettle();
       expect(find.text('Twitch クライアント ID'), findsOneWidget);
     },

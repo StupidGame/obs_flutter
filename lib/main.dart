@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'src/desktop_studio.dart';
 import 'src/models.dart';
 import 'src/plugins_page.dart';
+import 'src/stream_chat_overlay.dart';
 import 'src/stream_info_page.dart';
 import 'src/stream_metadata.dart';
 
@@ -68,6 +69,7 @@ class _StudioPageState extends State<StudioPage> {
   int _bitrate = 0;
   bool _capturing = false;
   bool _recording = false;
+  bool _chatVisible = false;
   bool _muted = false;
   double _gain = 1;
   bool _busy = true;
@@ -503,6 +505,8 @@ class _StudioPageState extends State<StudioPage> {
   }
 
   Widget _studio(bool enabled) {
+    final service = StreamingService.forServer(_settings.server);
+    final showChat = _chatVisible && service != StreamingService.custom;
     final preview = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -521,6 +525,14 @@ class _StudioPageState extends State<StudioPage> {
                 _ => '接続中',
               }, const Color(0xffff8f89)),
             if (_recording) const _Status('REC', Color(0xffffb680)),
+            if (service != StreamingService.custom)
+              IconButton(
+                tooltip: showChat ? 'コメントを隠す' : 'コメントを表示',
+                isSelected: showChat,
+                icon: const Icon(Icons.chat_bubble_outline),
+                selectedIcon: const Icon(Icons.chat_bubble),
+                onPressed: () => setState(() => _chatVisible = !_chatVisible),
+              ),
           ],
         ),
         const SizedBox(height: 12),
@@ -530,26 +542,40 @@ class _StudioPageState extends State<StudioPage> {
             color: const Color(0xff0a0e0f),
             child: AspectRatio(
               aspectRatio: 16 / 9,
-              child: Center(
-                child: _capturing && _scene.source != CaptureSource.screen
-                    ? AspectRatio(
-                        aspectRatio: _settings.portrait ? 9 / 16 : 16 / 9,
-                        child: _desktopPreview(),
-                      )
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _capturing
-                                ? Icons.screen_share_outlined
-                                : Icons.videocam_off_outlined,
-                            size: 36,
-                            color: studioAccent,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Center(
+                    child: _capturing && _scene.source != CaptureSource.screen
+                        ? AspectRatio(
+                            aspectRatio: _settings.portrait ? 9 / 16 : 16 / 9,
+                            child: _desktopPreview(),
+                          )
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _capturing
+                                    ? Icons.screen_share_outlined
+                                    : Icons.videocam_off_outlined,
+                                size: 36,
+                                color: studioAccent,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                _capturing ? '画面キャプチャ中' : _scene.source.label,
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 10),
-                          Text(_capturing ? '画面キャプチャ中' : _scene.source.label),
-                        ],
-                      ),
+                  ),
+                  if (showChat)
+                    StreamChatOverlay(
+                      key: ValueKey(service),
+                      api: _metadata,
+                      service: service,
+                      onConnect: () => _editStreamInfo(service),
+                    ),
+                ],
               ),
             ),
           ),

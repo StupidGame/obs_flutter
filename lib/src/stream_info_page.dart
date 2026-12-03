@@ -271,6 +271,7 @@ class _StreamInfoPageState extends State<StreamInfoPage> {
       channel: broadcast.channel,
       status: broadcast.status,
       categoryId: result.categoryId,
+      liveChatId: broadcast.liveChatId,
       startTime: broadcast.startTime,
     );
     _broadcasts = [

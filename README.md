@@ -30,6 +30,10 @@ Android、iOS、Windows、Linux、macOS で、カメラや画面を使って配�
 - **YouTube Live** では、書き込み権限 `https://www.googleapis.com/auth/youtube.force-ssl` を付けたユーザーアクセストークンで接続します。OAuth 2.0 Playground を使う場合はスコープを入力して認可し、コードを交換して **Access token** をコピーします。アプリで配信中または予約済みの枠を選び、タイトル・説明文・カテゴリを編集できます。カテゴリは端末の地域と言語に合わせた一覧から選び、**YouTube の配信情報を保存** を押します。[YouTube の OAuth 認証](https://developers.google.com/youtube/data/live/authentication) · [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/)
 - **Twitch** では、開発者コンソールでクライアント種別を Public にしたアプリを登録し、そのクライアント ID で認証コードを取得します。ブラウザで認証した後、アプリで **認証を確認** を選びます。既存のユーザーアクセストークンでも接続できます。接続後は配信タイトルを編集でき、カテゴリは名前で検索して選べます。**Twitch の配信情報を保存** には `channel:manage:broadcast` 権限が必要です。[Twitch の認証](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow) · [配信情報の API](https://dev.twitch.tv/docs/api/reference/channels/#modify-channel-information)
 
+### コメントのオーバーレイ
+
+スタジオの **プレビュー → コメントを表示** を押すと、配信先のコメントがプレビューに重なります。YouTube はライブチャットが始まると表示し、同時に複数の配信枠がある場合は枠を選べます。Twitch は接続したチャンネルのコメントやサブスク通知を表示します。以前に Twitch を接続した場合はコメント閲覧権限 `user:read:chat` を付けて接続し直してください。画面キャプチャでスタジオ画面を共有する場合は、オーバーレイも共有映像に映ります。
+
 ## プラグイン
 
 ### スマホでインストール

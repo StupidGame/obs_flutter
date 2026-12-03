@@ -237,14 +237,17 @@ void main() {
       expect(api.connected(StreamingService.twitch), isTrue);
       expect(calls.first.bodyFields, {
         'client_id': 'app123',
-        'scopes': 'channel:manage:broadcast',
+        'scopes': 'channel:manage:broadcast user:read:chat',
       });
       expect(calls[1].bodyFields['device_code'], 'test-device');
       expect(
         calls[1].bodyFields['grant_type'],
         'urn:ietf:params:oauth:grant-type:device_code',
       );
-      expect(calls[1].bodyFields['scopes'], 'channel:manage:broadcast');
+      expect(
+        calls[1].bodyFields['scopes'],
+        'channel:manage:broadcast user:read:chat',
+      );
       expect(
         calls.every((request) => request.url.path != '/helix/users'),
         isTrue,
