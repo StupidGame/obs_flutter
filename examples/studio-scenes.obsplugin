@@ -1,0 +1,11 @@
+{
+  "format": "obs-flutter-plugin",
+  "schemaVersion": 1,
+  "id": "example.studio-scenes",
+  "name": "デモ用シーン",
+  "version": "1.0.0",
+  "scenes": [
+    { "name": "トーク", "source": "front", "overlay": "ご視聴ありがとうございます" },
+    { "name": "デモ", "source": "screen", "overlay": "操作デモ" }
+  ]
+}

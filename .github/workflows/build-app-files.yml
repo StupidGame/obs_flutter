@@ -1,0 +1,133 @@
+name: Build app files
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.47.9'
+
+concurrency:
+  group: app-files-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Flutter validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: gradle/actions/wrapper-validation@v6.4.0
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test
+
+  android:
+    name: Android APK
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - uses: gradle/actions/setup-gradle@v6.4.0
+      - run: chmod +x android/gradlew
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - run: flutter pub get --enforce-lockfile
+      - name: Build APK
+        env:
+          KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_KEYSTORE_BASE64 || '' }}
+          OBS_ANDROID_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_STORE_PASSWORD || '' }}
+          OBS_ANDROID_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_KEY_ALIAS || '' }}
+          OBS_ANDROID_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.OBS_ANDROID_KEY_PASSWORD || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            umask 077
+            export OBS_ANDROID_KEYSTORE="$RUNNER_TEMP/obs-flutter.jks"
+            trap 'rm -f "$OBS_ANDROID_KEYSTORE"' EXIT
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$OBS_ANDROID_KEYSTORE"
+            for value in "$OBS_ANDROID_STORE_PASSWORD" "$OBS_ANDROID_KEY_ALIAS" "$OBS_ANDROID_KEY_PASSWORD"; do
+              if [[ -z "$value" ]]; then
+                echo "Configure all four OBS_ANDROID signing secrets."
+                exit 1
+              fi
+            done
+          fi
+          unset KEYSTORE_BASE64
+          flutter build apk --release --build-number="$GITHUB_RUN_NUMBER"
+      - name: Verify and package APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/OBS-Flutter.apk
+          cp LICENSE THIRD_PARTY_NOTICES.txt dist/
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs dist/OBS-Flutter.apk > dist/android-signature.txt
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: OBS-Flutter-Android
+          if-no-files-found: error
+          retention-days: 14
+          path: dist/
+
+  ios:
+    name: iOS IPA and Simulator
+    needs: validate
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Build unsigned device app
+        run: flutter build ios --release --no-codesign --build-number="$GITHUB_RUN_NUMBER"
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist" "$RUNNER_TEMP/obs-ios/Payload"
+          cp LICENSE THIRD_PARTY_NOTICES.txt dist/
+          test -d build/ios/iphoneos/Runner.app
+          test ! -d build/ios/iphoneos/Runner.app/_CodeSignature
+          ditto build/ios/iphoneos/Runner.app "$RUNNER_TEMP/obs-ios/Payload/OBS-Flutter.app"
+          cd "$RUNNER_TEMP/obs-ios"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/dist/OBS-Flutter-unsigned.ipa" Payload
+      - name: Build and package Simulator app
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build ios --simulator --debug --build-number="$GITHUB_RUN_NUMBER"
+          ditto -c -k --sequesterRsrc --keepParent build/ios/iphonesimulator/Runner.app dist/OBS-Flutter-simulator.app.zip
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: OBS-Flutter-iOS
+          if-no-files-found: error
+          retention-days: 14
+          path: dist/
